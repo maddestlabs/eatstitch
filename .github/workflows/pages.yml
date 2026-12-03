@@ -1,0 +1,78 @@
+name: Build & Deploy Eatstitch to GitHub Pages
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 'latest'
+
+      - name: Verify Emscripten Toolchain
+        run: emcc --version
+
+      - name: Configure & Compile Eatstitch Web (WebGPU + WASM)
+        run: |
+          emcmake cmake -B build-web -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-web --target eatstitch_web
+
+      - name: Configure & Compile Eatstitch WebGL2 Fallback (Safari 15.2+ / iPadOS)
+        run: |
+          emcmake cmake -S web-webgl -B build-webgl -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-webgl --target eatstitch_webgl
+
+      - name: Assemble GitHub Pages Distribution
+        run: |
+          mkdir -p dist/webgl
+
+          # WebGPU primary host
+          cp -f build-web/index.html dist/
+          cp -f build-web/eatstitch.html dist/
+          cp -f build-web/eatstitch.js dist/
+          cp -f build-web/eatstitch.wasm dist/
+
+          # Standalone WebGL2 fallback (auto-redirected when WebGPU is unavailable)
+          cp -f build-webgl/index.html dist/webgl/
+          cp -f build-webgl/eatstitch.html dist/webgl/
+          cp -f build-webgl/eatstitch.js dist/webgl/
+          cp -f build-webgl/eatstitch.wasm dist/webgl/
+
+          # Disable Jekyll processing on GitHub Pages
+          touch dist/.nojekyll
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

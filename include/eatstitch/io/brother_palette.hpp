@@ -1,0 +1,26 @@
+#pragma once
+
+#include "eatstitch/stitch/stitch_plan.hpp"
+
+#include <cstdint>
+
+namespace eatstitch {
+
+struct BrotherThreadEntry {
+    uint8_t index; // 1..64 PEC palette index
+    ColorRGB rgb;
+    const char* name;
+    const char* catalog_code;
+};
+
+// Returns the RGB color for a Brother PEC palette index (1..64; out-of-range wraps safely).
+ColorRGB brother_palette_color(uint8_t pec_index);
+
+// Returns the human-readable Brother thread name for a PEC palette index (1..64).
+const char* brother_palette_name(uint8_t pec_index);
+
+// Maps an arbitrary RGB color to the closest Brother PEC palette index (1..64)
+// using perceptual CIE Lab (Delta-E) distance.
+uint8_t nearest_brother_palette_index(ColorRGB rgb);
+
+} // namespace eatstitch

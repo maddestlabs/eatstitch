@@ -1,0 +1,79 @@
+# Eatstitch
+
+> **Lean, Web-First & iPad-First Machine Embroidery Engine**  
+> *An Ink/Stitch-compatible C++20 / WebAssembly embroidery digitizer, live 3D stitch simulator, and Brother `.pes` exporter built on the SolEngine / Eatsbits vector core.*
+
+---
+
+## Why Eatstitch?
+
+[Ink/Stitch](https://github.com/inkstitch/inkstitch) has the most proven open-source embroidery workflow and stitch quality available, but its stack (Inkscape + Python + Electron + GEOS + NetworkX) is heavy on older laptops and cannot run natively on tablets or phones.
+
+**Eatstitch** aims to bring Ink/Stitch's proven workflow and stitch accuracy to a **small, fast, cross-platform C++20 + WebAssembly app** that runs smoothly on:
+- **Older iPads & mobile browsers** via a standalone single-threaded **WebGL2 (Safari 15.2+)** build (proven by [SolEngine](https://github.com/maddestlabs/solengine)), with no COOP/COEP or SharedArrayBuffer required.
+- **Modern web browsers** via **WebGPU**.
+- **Native desktop** (Windows / macOS / Linux) via **WebGPU (`wgpu-native` / Dawn)**.
+
+---
+
+## Core Design Principles
+
+1. **First-Class `inkstitch:*` SVG Compatibility:**  
+   Never discard digitizing intent. Eatstitch preserves the full XML DOM (via `pugixml`) so existing Ink/Stitch `.svg` files open accurately, retain their `inkstitch:*` parameters, layers, and satin rail/rung geometry, and round-trip cleanly back to Ink/Stitch.
+2. **Real-Time Stitch Recalculation:**  
+   Compiled C++20 + integer-exact geometry (`Clipper2`) replaces Python + Shapely so stitch plans update live as you tweak density, angle, underlay, or pull compensation—no slow modal preview dialogs.
+3. **Brother-First Machine Output:**  
+   Rock-solid `.pes` / `.pec` export (plus `.dst`, `.jef`, `.exp`, `.vp3`) with Brother thread palette mapping, hoop bounds checking, and a clean iPadOS Files export workflow.
+4. **Embroidery-First UI (Not an Inkscape Clone):**  
+   Keep the binary and UI lean by focusing on SVG import, live stitch parameter editing, sequence ordering, realistic 3D thread simulation, and touch-friendly rail/node adjustments.
+5. **Procedural Embroidery via Eatscript (Future):**  
+   Integrate the Eatsbits/SolEngine **Eatscript** VM for parametric borders, stippling, motifs, and generative embroidery patterns.
+
+---
+
+## Planned Repository Structure
+
+```text
+eatstitch/
+├── README.md                    # Project overview and goals
+├── ARCHITECTURE.md              # Technical architecture & subsystem breakdown
+├── ROADMAP.md                   # Phased milestones (MVP -> Ink/Stitch parity -> Eatscript)
+├── AGENTS.md                    # AI agent & build/test safety policies
+├── .gitignore
+├── docs/
+│   ├── INKSTITCH_COMPAT.md      # inkstitch:* SVG spec, path conventions, round-trip rules
+│   └── BROTHER_PES_WORKFLOW.md  # Brother .pes/.pec constraints & iPad transfer workflow
+├── include/eatstitch/
+│   ├── svg/                     # pugixml DOM loader, path/transform/mm-unit extractor
+│   ├── geom/                    # Clipper2 wrapper, polygon offsets, clipping, graph utils
+│   ├── stitch/                  # Running, Satin, Auto-Fill, Underlay, Pull Comp, Routing
+│   ├── io/                      # .pes/.pec, .dst, .jef, .exp, .vp3 serializers & thread tables
+│   ├── render/                  # WebGPU / WebGL2 3D thread renderer & stitch simulator
+│   ├── ui/                      # Touch-first iPad & desktop inspector, layers, hoop canvas
+│   └── eatscript/               # Procedural embroidery scripting bridge (Phase 3)
+├── src/                         # Matching C++20 implementation tree
+├── assets/
+│   ├── palettes/                # Brother, Madeira, DMC thread color tables
+│   ├── fonts/                   # UI fonts & future pre-digitized satin lettering
+│   └── shaders/                 # WGSL / WebGL2 thread sheen & fabric shaders
+├── samples/                     # Reference Ink/Stitch .svg & .pes verification designs
+├── web/                         # WebGPU web host shell
+├── web-webgl/                   # Standalone WebGL2 shell (Safari 15.2+ / older iPad)
+├── third_party/                 # Vendored lightweight deps (pugixml, Clipper2, etc.)
+└── tools/                       # Build, palette conversion, and inspection scripts
+```
+
+---
+
+## Documentation Index
+
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Full technical stack, dependency choices, and why we chose `pugixml` + `Clipper2` over NanoSVG / GEOS.
+- **[ROADMAP.md](ROADMAP.md)** — Scoped phases from an iPad-ready Ink/Stitch SVG→PES MVP to full parity and Eatscript.
+- **[docs/INKSTITCH_COMPAT.md](docs/INKSTITCH_COMPAT.md)** — Supported `inkstitch:*` attributes, satin rail/rung conventions, and millimeter unit rules.
+- **[docs/BROTHER_PES_WORKFLOW.md](docs/BROTHER_PES_WORKFLOW.md)** — Brother `.pes`/`.pec` details, hoop sizes, and iPad-to-machine transfer flow.
+
+---
+
+## License Note
+
+Target license is **GNU General Public License v3.0 (GPLv3)** to align cleanly with **SolEngine** and **Ink/Stitch** (allowing direct algorithmic reference and compatibility with Ink/Stitch's open-source ecosystem).

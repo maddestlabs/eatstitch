@@ -1,0 +1,42 @@
+# Build and temporary output directories
+build/
+build-web/
+build-webgl/
+bin/
+out/
+_site/
+
+# CMake & Ninja artifacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+.ninja_deps
+.ninja_log
+
+# Editor and IDE configurations
+.vscode/
+.vs/
+*.sln
+*.vcxproj*
+
+# OS specific artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python dev cache
+__pycache__/
+*.pyc
+
+# Compilation objects & debug symbols
+*.o
+*.obj
+*.d
+*.pdb
+*.lib
+*.wasm
+*.js.mem
+
+# Preserve bundled desktop WebGPU libraries when added
+!third_party/wgpu/lib/wgpu_native.dll
+!third_party/wgpu/lib/wgpu_native.dll.lib
