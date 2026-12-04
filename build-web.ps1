@@ -109,7 +109,7 @@ if (-not $SkipWebGL) {
             $webglBuildDir = Join-Path $rootDir "build-webgl"
             $webglDestDir = Join-Path $buildDir "webgl"
             New-Item -ItemType Directory -Path $webglDestDir -Force | Out-Null
-            foreach ($wf in @("index.html", "eatstitch.html", "eatstitch.js", "eatstitch.wasm")) {
+            foreach ($wf in @("index.html", "eatstitch.html", "eatstitch.js", "eatstitch.wasm", "eatstitch_ui.css", "eatstitch_ui.js")) {
                 $srcWf = Join-Path $webglBuildDir $wf
                 if (Test-Path $srcWf) {
                     Copy-Item -Path $srcWf -Destination (Join-Path $webglDestDir $wf) -Force

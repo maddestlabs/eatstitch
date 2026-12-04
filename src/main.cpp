@@ -1,4 +1,5 @@
 #include "eatstitch/api/embroidery_api.hpp"
+#include "eatstitch/api/json.hpp"
 #include "eatstitch/io/pes_io.hpp"
 #include "eatstitch/render/camera_2d.hpp"
 #include "eatstitch/render/stitch_renderer.hpp"
@@ -62,6 +63,7 @@ struct AppState {
     eatstitch::EmbroideryAPI api;
     std::string api_response_cache;
     std::string api_declarations_cache;
+    std::string ui_query_cache;
 
     void auto_pick_hoop() {
         for (int i = 0; i < eatstitch::kBrotherHoopCount; ++i) {
@@ -208,6 +210,15 @@ void on_scroll(GLFWwindow* win, double, double yoffset) {
 
 void on_key(GLFWwindow*, int key, int, int action, int) {
     if (action != GLFW_PRESS) return;
+#ifdef __EMSCRIPTEN__
+    int editing_text = EM_ASM_INT({
+        var el = document.activeElement;
+        if (!el) return 0;
+        var t = el.tagName;
+        return (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || el.isContentEditable) ? 1 : 0;
+    });
+    if (editing_text) return;
+#endif
     if (key == GLFW_KEY_SPACE) {
         g_app.sim_playing = !g_app.sim_playing;
         if (g_app.sim_playing && g_app.sim_progress >= 0.999f) {
@@ -463,10 +474,366 @@ int eatstitch_api_can_redo() {
     return g_app.api.can_redo() ? 1 : 0;
 }
 
+int eatstitch_api_undo_depth() {
+    return g_app.api.undo_depth();
+}
+
+int eatstitch_api_rollback_to_depth(int target_depth) {
+    return g_app.api.rollback_to_depth(target_depth) ? 1 : 0;
+}
+
 const char* eatstitch_trace_rgba(const uint8_t* rgba, int width, int height, const char* opts_json) {
     g_app.api_response_cache = g_app.api.trace_rgba_json(
         rgba, width, height, opts_json ? opts_json : "{}");
     return g_app.api_response_cache.c_str();
+}
+
+} // extern "C"
+
+namespace {
+
+std::string rgb_to_hex(eatstitch::ColorRGB c) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+    return std::string(buf);
+}
+
+const char* kind_to_str(eatstitch::ElementKind k) {
+    switch (k) {
+        case eatstitch::ElementKind::Fill: return "fill";
+        case eatstitch::ElementKind::RunningStitch: return "running";
+        case eatstitch::ElementKind::SatinColumn: return "satin";
+    }
+    return "fill";
+}
+
+void compute_svg_center_mm(const eatstitch::SvgDocument& doc, float& out_cx, float& out_cy) {
+    float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+    bool any = false;
+    for (const auto& el : doc.elements) {
+        for (const auto& sp : el.subpaths) {
+            for (const auto& pt : sp.points) {
+                min_x = std::min(min_x, pt.x);
+                min_y = std::min(min_y, pt.y);
+                max_x = std::max(max_x, pt.x);
+                max_y = std::max(max_y, pt.y);
+                any = true;
+            }
+        }
+    }
+    if (any) {
+        out_cx = 0.5f * (min_x + max_x);
+        out_cy = 0.5f * (min_y + max_y);
+    } else {
+        out_cx = 0.0f;
+        out_cy = 0.0f;
+    }
+}
+
+float point_to_seg_dist(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len2 = dx * dx + dy * dy;
+    float t = 0.0f;
+    if (len2 > 1e-8f) {
+        t = std::clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0.0f, 1.0f);
+    }
+    float cx = ax + t * dx;
+    float cy = ay + t * dy;
+    return std::hypot(px - cx, py - cy);
+}
+
+bool point_in_polyline(float px, float py, const eatstitch::Polyline& pl) {
+    if (pl.points.size() < 3) return false;
+    bool inside = false;
+    size_t n = pl.points.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        float xi = pl.points[i].x, yi = pl.points[i].y;
+        float xj = pl.points[j].x, yj = pl.points[j].y;
+        bool intersect = ((yi > py) != (yj > py)) &&
+                         (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12f) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+eatstitch::json::Value build_element_overlay_json(const eatstitch::EmbroideryElement& el, float svg_cx, float svg_cy) {
+    using eatstitch::json::Value;
+    Value obj = Value::object();
+    obj["id"] = el.id;
+    obj["kind"] = kind_to_str(el.kind);
+    eatstitch::ColorRGB col = (el.kind == eatstitch::ElementKind::Fill)
+        ? (el.has_fill ? el.fill_color : el.stroke_color)
+        : (el.has_stroke ? el.stroke_color : el.fill_color);
+    obj["color"] = rgb_to_hex(col);
+
+    float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+    bool valid = false;
+    Value polys = Value::array();
+    for (const auto& sp : el.subpaths) {
+        if (sp.points.empty()) continue;
+        Value poly = Value::array();
+        size_t n = sp.points.size();
+        size_t step = std::max<size_t>(1, n / 96);
+        for (size_t i = 0; i < n; i += step) {
+            const auto& pt = sp.points[i];
+            min_x = std::min(min_x, pt.x);
+            min_y = std::min(min_y, pt.y);
+            max_x = std::max(max_x, pt.x);
+            max_y = std::max(max_y, pt.y);
+            valid = true;
+            Value pair = Value::array();
+            pair.push_back(static_cast<double>(pt.x - svg_cx));
+            pair.push_back(static_cast<double>(pt.y - svg_cy));
+            poly.push_back(std::move(pair));
+        }
+        if (sp.closed && n > 1) {
+            const auto& p0 = sp.points.front();
+            Value pair = Value::array();
+            pair.push_back(static_cast<double>(p0.x - svg_cx));
+            pair.push_back(static_cast<double>(p0.y - svg_cy));
+            poly.push_back(std::move(pair));
+        }
+        polys.push_back(std::move(poly));
+    }
+
+    Value wb = Value::object();
+    Value sb = Value::object();
+    if (valid) {
+        wb["min_x"] = static_cast<double>(min_x - svg_cx);
+        wb["min_y"] = static_cast<double>(min_y - svg_cy);
+        wb["max_x"] = static_cast<double>(max_x - svg_cx);
+        wb["max_y"] = static_cast<double>(max_y - svg_cy);
+        sb["min_x"] = static_cast<double>(min_x);
+        sb["min_y"] = static_cast<double>(min_y);
+        sb["max_x"] = static_cast<double>(max_x);
+        sb["max_y"] = static_cast<double>(max_y);
+        obj["width_mm"] = static_cast<double>(max_x - min_x);
+        obj["height_mm"] = static_cast<double>(max_y - min_y);
+    } else {
+        obj["width_mm"] = 0.0;
+        obj["height_mm"] = 0.0;
+    }
+    obj["world_bounds_mm"] = std::move(wb);
+    obj["svg_bounds_mm"] = std::move(sb);
+    obj["polylines_world_mm"] = std::move(polys);
+    return obj;
+}
+
+} // namespace
+
+extern "C" {
+
+const char* eatstitch_get_camera_json() {
+    using eatstitch::json::Value;
+    Value v = Value::object();
+    v["cx"] = static_cast<double>(g_app.camera.center_x_mm);
+    v["cy"] = static_cast<double>(g_app.camera.center_y_mm);
+    v["px_per_mm"] = static_cast<double>(g_app.camera.px_per_mm);
+    v["vw"] = static_cast<double>(g_app.camera.viewport_w);
+    v["vh"] = static_cast<double>(g_app.camera.viewport_h);
+    g_app.ui_query_cache = eatstitch::json::stringify(v);
+    return g_app.ui_query_cache.c_str();
+}
+
+const char* eatstitch_get_elements_json() {
+    using eatstitch::json::Value;
+    Value arr = Value::array();
+    if (g_app.has_svg) {
+        float svg_cx = 0.0f, svg_cy = 0.0f;
+        compute_svg_center_mm(g_app.svg_doc, svg_cx, svg_cy);
+        for (const auto& el : g_app.svg_doc.elements) {
+            arr.push_back(build_element_overlay_json(el, svg_cx, svg_cy));
+        }
+    }
+    g_app.ui_query_cache = eatstitch::json::stringify(arr);
+    return g_app.ui_query_cache.c_str();
+}
+
+const char* eatstitch_pick_at_pixel(float px, float py) {
+    using eatstitch::json::Value;
+    float wx = 0.0f, wy = 0.0f;
+    g_app.camera.screen_to_mm(px, py, wx, wy);
+    float tol_mm = std::max(2.0f, 11.0f / std::max(0.5f, g_app.camera.px_per_mm));
+
+    Value res = Value::object();
+    res["hit"] = false;
+    res["world_x_mm"] = static_cast<double>(wx);
+    res["world_y_mm"] = static_cast<double>(wy);
+
+    // 1. Check jump stitches first if visible and directly clicked (within tight tolerance)
+    if (g_app.show_jumps) {
+        float best_jump_d = tol_mm * 0.85f;
+        int best_blk = -1;
+        int best_idx = -1;
+        float jx0 = 0, jy0 = 0, jx1 = 0, jy1 = 0;
+        for (size_t bi = 0; bi < g_app.plan.blocks.size(); ++bi) {
+            const auto& sts = g_app.plan.blocks[bi].stitches;
+            for (size_t si = 1; si < sts.size(); ++si) {
+                if (sts[si].op == eatstitch::StitchOp::Jump || sts[si].op == eatstitch::StitchOp::Trim) {
+                    float d = point_to_seg_dist(wx, wy, sts[si - 1].x_mm, sts[si - 1].y_mm, sts[si].x_mm, sts[si].y_mm);
+                    float len = std::hypot(sts[si].x_mm - sts[si - 1].x_mm, sts[si].y_mm - sts[si - 1].y_mm);
+                    if (len > 1.5f && d < best_jump_d) {
+                        best_jump_d = d;
+                        best_blk = static_cast<int>(bi);
+                        best_idx = static_cast<int>(si);
+                        jx0 = sts[si - 1].x_mm; jy0 = sts[si - 1].y_mm;
+                        jx1 = sts[si].x_mm; jy1 = sts[si].y_mm;
+                    }
+                }
+            }
+        }
+        if (best_blk >= 0) {
+            res["hit"] = true;
+            res["type"] = "jump";
+            res["block_index"] = best_blk;
+            res["stitch_index"] = best_idx;
+            res["length_mm"] = static_cast<double>(std::hypot(jx1 - jx0, jy1 - jy0));
+            Value seg = Value::array();
+            Value p0 = Value::array(); p0.push_back(static_cast<double>(jx0)); p0.push_back(static_cast<double>(jy0));
+            Value p1 = Value::array(); p1.push_back(static_cast<double>(jx1)); p1.push_back(static_cast<double>(jy1));
+            seg.push_back(std::move(p0)); seg.push_back(std::move(p1));
+            res["segment_world_mm"] = std::move(seg);
+            g_app.ui_query_cache = eatstitch::json::stringify(res);
+            return g_app.ui_query_cache.c_str();
+        }
+    }
+
+    // 2. Hit-test SVG elements in reverse draw order (topmost first)
+    if (g_app.has_svg) {
+        float svg_cx = 0.0f, svg_cy = 0.0f;
+        compute_svg_center_mm(g_app.svg_doc, svg_cx, svg_cy);
+        float sx = wx + svg_cx;
+        float sy = wy + svg_cy;
+
+        // Pass A: exact stroke/satin edge proximity or fill interior
+        for (int i = static_cast<int>(g_app.svg_doc.elements.size()) - 1; i >= 0; --i) {
+            const auto& el = g_app.svg_doc.elements[static_cast<size_t>(i)];
+            bool matched = false;
+            if (el.kind == eatstitch::ElementKind::Fill) {
+                int inside_count = 0;
+                for (const auto& sp : el.subpaths) {
+                    if (point_in_polyline(sx, sy, sp)) ++inside_count;
+                }
+                if (inside_count % 2 == 1) matched = true;
+            }
+            if (!matched) {
+                for (const auto& sp : el.subpaths) {
+                    size_t n = sp.points.size();
+                    for (size_t k = 1; k < n; ++k) {
+                        if (point_to_seg_dist(sx, sy, sp.points[k - 1].x, sp.points[k - 1].y,
+                                              sp.points[k].x, sp.points[k].y) <= tol_mm) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched && sp.closed && n > 2) {
+                        if (point_to_seg_dist(sx, sy, sp.points.back().x, sp.points.back().y,
+                                              sp.points.front().x, sp.points.front().y) <= tol_mm) {
+                            matched = true;
+                        }
+                    }
+                    if (matched) break;
+                }
+            }
+            if (matched) {
+                res["hit"] = true;
+                res["type"] = "element";
+                res["element"] = build_element_overlay_json(el, svg_cx, svg_cy);
+                g_app.ui_query_cache = eatstitch::json::stringify(res);
+                return g_app.ui_query_cache.c_str();
+            }
+        }
+    }
+
+    g_app.ui_query_cache = eatstitch::json::stringify(res);
+    return g_app.ui_query_cache.c_str();
+}
+
+const char* eatstitch_query_region_pixels(float px0, float py0, float px1, float py1) {
+    using eatstitch::json::Value;
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    g_app.camera.screen_to_mm(px0, py0, x0, y0);
+    g_app.camera.screen_to_mm(px1, py1, x1, y1);
+    float wmin_x = std::min(x0, x1), wmax_x = std::max(x0, x1);
+    float wmin_y = std::min(y0, y1), wmax_y = std::max(y0, y1);
+
+    Value res = Value::object();
+    Value wb = Value::object();
+    wb["min_x"] = static_cast<double>(wmin_x);
+    wb["min_y"] = static_cast<double>(wmin_y);
+    wb["max_x"] = static_cast<double>(wmax_x);
+    wb["max_y"] = static_cast<double>(wmax_y);
+    res["world_bounds_mm"] = std::move(wb);
+    res["width_mm"] = static_cast<double>(wmax_x - wmin_x);
+    res["height_mm"] = static_cast<double>(wmax_y - wmin_y);
+
+    Value elems = Value::array();
+    if (g_app.has_svg) {
+        float svg_cx = 0.0f, svg_cy = 0.0f;
+        compute_svg_center_mm(g_app.svg_doc, svg_cx, svg_cy);
+        float smin_x = wmin_x + svg_cx, smax_x = wmax_x + svg_cx;
+        float smin_y = wmin_y + svg_cy, smax_y = wmax_y + svg_cy;
+        Value sb = Value::object();
+        sb["min_x"] = static_cast<double>(smin_x);
+        sb["min_y"] = static_cast<double>(smin_y);
+        sb["max_x"] = static_cast<double>(smax_x);
+        sb["max_y"] = static_cast<double>(smax_y);
+        res["svg_bounds_mm"] = std::move(sb);
+
+        for (const auto& el : g_app.svg_doc.elements) {
+            bool hits = false;
+            float emin_x = 1e30f, emin_y = 1e30f, emax_x = -1e30f, emax_y = -1e30f;
+            for (const auto& sp : el.subpaths) {
+                for (const auto& pt : sp.points) {
+                    emin_x = std::min(emin_x, pt.x);
+                    emin_y = std::min(emin_y, pt.y);
+                    emax_x = std::max(emax_x, pt.x);
+                    emax_y = std::max(emax_y, pt.y);
+                    if (pt.x >= smin_x && pt.x <= smax_x && pt.y >= smin_y && pt.y <= smax_y) {
+                        hits = true;
+                    }
+                }
+            }
+            // Also count if the selection box is inside a larger fill element's bbox + interior
+            if (!hits && emin_x <= smax_x && emax_x >= smin_x && emin_y <= smax_y && emax_y >= smin_y) {
+                float rcx = 0.5f * (smin_x + smax_x);
+                float rcy = 0.5f * (smin_y + smax_y);
+                if (el.kind == eatstitch::ElementKind::Fill) {
+                    int inside_count = 0;
+                    for (const auto& sp : el.subpaths) {
+                        if (point_in_polyline(rcx, rcy, sp)) ++inside_count;
+                    }
+                    if (inside_count % 2 == 1) hits = true;
+                } else {
+                    hits = true;
+                }
+            }
+            if (hits) {
+                elems.push_back(build_element_overlay_json(el, svg_cx, svg_cy));
+            }
+        }
+    }
+    res["elements"] = std::move(elems);
+
+    int jump_count = 0;
+    for (const auto& blk : g_app.plan.blocks) {
+        for (size_t si = 1; si < blk.stitches.size(); ++si) {
+            const auto& st = blk.stitches[si];
+            if (st.op == eatstitch::StitchOp::Jump || st.op == eatstitch::StitchOp::Trim) {
+                const auto& prev = blk.stitches[si - 1];
+                float jmin_x = std::min(prev.x_mm, st.x_mm), jmax_x = std::max(prev.x_mm, st.x_mm);
+                float jmin_y = std::min(prev.y_mm, st.y_mm), jmax_y = std::max(prev.y_mm, st.y_mm);
+                if (jmin_x <= wmax_x && jmax_x >= wmin_x && jmin_y <= wmax_y && jmax_y >= wmin_y) {
+                    ++jump_count;
+                }
+            }
+        }
+    }
+    res["jump_count"] = jump_count;
+
+    g_app.ui_query_cache = eatstitch::json::stringify(res);
+    return g_app.ui_query_cache.c_str();
 }
 
 } // extern "C"

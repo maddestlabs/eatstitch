@@ -3,992 +3,184 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Eatstitch (WebGL2 — iPadOS)</title>
+    <title>Eatstitch Studio (WebGL2 — iPadOS)</title>
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
-        html, body {
-            position: fixed; inset: 0; overflow: hidden;
-            background: #14171c; color: #e6edf5;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            overscroll-behavior: none;
-        }
-        canvas#canvas {
-            position: fixed; inset: 0; width: 100%; height: 100%;
-            display: block; touch-action: none;
-        }
-        .hud-top {
-            position: fixed; top: max(10px, env(safe-area-inset-top, 10px)); left: 12px; right: 12px;
-            display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-            padding: 8px 12px; border-radius: 12px;
-            background: rgba(20, 24, 30, 0.88); backdrop-filter: blur(10px);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            z-index: 10;
-        }
-        .brand { font-weight: 700; letter-spacing: 0.03em; margin-right: 4px; color: #8ec5fc; }
-        button, select, label.btn {
-            background: #232a35; color: #e6edf5; border: 1px solid rgba(255,255,255,0.16);
-            border-radius: 8px; padding: 7px 11px; font-size: 13px; cursor: pointer;
-        }
-        button:active, label.btn:active { background: #313b4a; }
-        .stats { margin-left: auto; font-size: 13px; color: #b8c4d4; display: flex; gap: 10px; align-items: center; }
-        .badge-warn {
-            display: none; background: #b91c1c; color: #fff; padding: 3px 8px;
-            border-radius: 6px; font-weight: 600; font-size: 12px;
-        }
-        .hud-params {
-            position: fixed; top: 68px; right: 12px; width: 230px;
-            display: none; flex-direction: column; gap: 10px;
-            padding: 12px; border-radius: 12px;
-            background: rgba(20, 24, 30, 0.88); backdrop-filter: blur(10px);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            z-index: 10; font-size: 12px;
-        }
-        .hud-params h3 { font-size: 13px; color: #8ec5fc; margin-bottom: 2px; }
-        .param-row { display: flex; flex-direction: column; gap: 4px; }
-        .param-row .lbl { display: flex; justify-content: space-between; color: #cbd5e1; }
-        .param-check { display: flex; align-items: center; gap: 8px; color: #cbd5e1; }
-        .hud-bottom {
-            position: fixed; bottom: max(12px, env(safe-area-inset-bottom, 12px)); left: 12px; right: 12px;
-            display: flex; gap: 10px; align-items: center;
-            padding: 10px 14px; border-radius: 12px;
-            background: rgba(20, 24, 30, 0.88); backdrop-filter: blur(10px);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            z-index: 10;
-        }
-        input[type="range"] { flex: 1; height: 24px; accent-color: #60a5fa; }
-        input[type="file"] { display: none; }
-        button.btn-accent {
-            background: linear-gradient(135deg, #2563eb, #4f46e5);
-            border-color: rgba(147, 197, 253, 0.45); color: #fff; font-weight: 600;
-        }
-        button:disabled { opacity: 0.42; cursor: not-allowed; }
-        .key-dot {
-            display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-            background: #f59e0b; margin-right: 5px; vertical-align: middle;
-        }
-        .key-dot.ready { background: #22c55e; }
-        .chat-drawer {
-            position: fixed; top: 68px; right: 12px;
-            bottom: calc(max(12px, env(safe-area-inset-bottom, 12px)) + 58px);
-            width: min(380px, calc(100vw - 24px));
-            display: none; flex-direction: column;
-            border-radius: 14px; overflow: hidden;
-            background: rgba(17, 21, 28, 0.94); backdrop-filter: blur(14px);
-            border: 1px solid rgba(147, 197, 253, 0.24);
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-            z-index: 20;
-        }
-        .chat-drawer.open { display: flex; }
-        .chat-header {
-            display: flex; align-items: center; gap: 6px; padding: 10px 12px;
-            background: rgba(30, 38, 50, 0.85); border-bottom: 1px solid rgba(255,255,255,0.1);
-        }
-        .chat-title { font-weight: 700; font-size: 13px; color: #93c5fd; margin-right: auto; }
-        .chat-header button { padding: 4px 8px; font-size: 12px; }
-        .chat-settings {
-            display: none; flex-direction: column; gap: 8px; padding: 10px 12px;
-            background: rgba(24, 30, 40, 0.96); border-bottom: 1px solid rgba(255,255,255,0.1);
-            font-size: 12px;
-        }
-        .chat-settings.open { display: flex; }
-        .chat-settings input[type="password"], .chat-settings input[type="text"], .chat-settings select {
-            width: 100%; background: #0f131a; color: #e6edf5;
-            border: 1px solid rgba(255,255,255,0.18); border-radius: 7px;
-            padding: 7px 9px; font-size: 13px; -webkit-user-select: text; user-select: text;
-        }
-        .chat-settings .row { display: flex; gap: 6px; align-items: center; }
-        .chat-chips {
-            display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
-            border-bottom: 1px solid rgba(255,255,255,0.07);
-        }
-        .chat-chip {
-            background: #1e2634; color: #cbd5e1; border: 1px solid rgba(255,255,255,0.12);
-            border-radius: 999px; padding: 4px 9px; font-size: 11px; cursor: pointer;
-        }
-        .chat-messages {
-            flex: 1; overflow-y: auto; padding: 10px 12px;
-            display: flex; flex-direction: column; gap: 8px;
-            -webkit-overflow-scrolling: touch; touch-action: pan-y;
-            -webkit-user-select: text; user-select: text;
-        }
-        .chat-msg {
-            max-width: 92%; padding: 8px 11px; border-radius: 10px;
-            font-size: 13px; line-height: 1.42; white-space: pre-wrap; word-break: break-word;
-        }
-        .chat-msg.user {
-            align-self: flex-end; background: #2563eb; color: #fff;
-            border-bottom-right-radius: 3px;
-        }
-        .chat-msg.assistant {
-            align-self: flex-start; background: #202734; color: #e6edf5;
-            border: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 3px;
-        }
-        .chat-msg.error {
-            align-self: stretch; background: rgba(185, 28, 28, 0.24); color: #fecaca;
-            border: 1px solid rgba(248, 113, 113, 0.35); font-size: 12px;
-        }
-        .chat-tool {
-            align-self: flex-start; font-size: 11px; color: #93c5fd;
-            background: rgba(37, 99, 235, 0.14); border: 1px solid rgba(147, 197, 253, 0.25);
-            border-radius: 8px; padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        }
-        .chat-input-bar {
-            display: flex; gap: 6px; padding: 9px 10px;
-            background: rgba(24, 30, 40, 0.92); border-top: 1px solid rgba(255,255,255,0.1);
-        }
-        .chat-input-bar textarea {
-            flex: 1; resize: none; height: 38px; max-height: 96px;
-            background: #0f131a; color: #e6edf5; border: 1px solid rgba(255,255,255,0.18);
-            border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit;
-            -webkit-user-select: text; user-select: text;
-        }
-        .concept-card {
-            align-self: flex-start; max-width: 96%; padding: 8px; border-radius: 10px;
-            background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(99, 102, 241, 0.45);
-            display: flex; flex-direction: column; gap: 8px;
-        }
-        .concept-card img {
-            width: 100%; max-height: 220px; object-fit: contain;
-            background: #ffffff; border-radius: 6px;
-        }
-        .concept-actions {
-            display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px;
-        }
-        .concept-actions select, .concept-actions button {
-            height: 28px; padding: 0 8px; font-size: 12px; border-radius: 6px;
-        }
-    </style>
+    <link rel="stylesheet" href="./eatstitch_ui.css">
 </head>
 <body>
-    <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
-
-    <div class="hud-top">
-        <span class="brand">Eatstitch</span>
-        <label class="btn" for="file-input">Open / Trace</label>
-        <input id="file-input" type="file" accept=".svg,.pes,.pec,.png,.jpg,.jpeg,.webp">
-        <select id="hoop-select" aria-label="Brother Hoop">
-            <option value="0">4×4 in (100×100 mm)</option>
-            <option value="1">5×7 in (130×180 mm)</option>
-            <option value="2">6×10 in (160×260 mm)</option>
-            <option value="3">8×12 in (200×300 mm)</option>
-        </select>
-        <button id="btn-export-pes">Export .pes</button>
-        <button id="btn-save-svg" style="display:none;">Save .svg</button>
-        <button id="btn-jumps">Jumps: On</button>
-        <button id="btn-reset">Reset View</button>
-        <button id="btn-undo" disabled>Undo</button>
-        <button id="btn-chat" class="btn-accent"><span id="chat-key-dot" class="key-dot"></span>Gemini Chat</button>
-        <div class="stats">
-            <span id="stat-text">Loading...</span>
-            <span id="hoop-warn" class="badge-warn">OUT OF HOOP</span>
-        </div>
-    </div>
-
-    <div id="params-panel" class="hud-params">
-        <h3>Fill Parameters (Live)</h3>
-        <div class="param-row">
-            <div class="lbl"><span>Row Spacing</span><span id="val-spacing">0.25 mm</span></div>
-            <input id="inp-spacing" type="range" min="18" max="100" value="25">
-        </div>
-        <div class="param-row">
-            <div class="lbl"><span>Fill Angle</span><span id="val-angle">0°</span></div>
-            <input id="inp-angle" type="range" min="-90" max="90" value="0">
-        </div>
-        <div class="param-row">
-            <div class="lbl"><span>Stitch Length</span><span id="val-len">3.0 mm</span></div>
-            <input id="inp-len" type="range" min="15" max="60" value="30">
-        </div>
-        <label class="param-check">
-            <input id="inp-underlay" type="checkbox" checked>
-            <span>Fill Underlay (Contour + Perp)</span>
-        </label>
-    </div>
-
-    <div id="chat-drawer" class="chat-drawer" aria-label="Gemini Embroidery Copilot">
-        <div class="chat-header">
-            <span class="chat-title">✦ Gemini Embroidery Copilot</span>
-            <button id="btn-chat-settings" title="API Key & Model Settings">⚙</button>
-            <button id="btn-chat-clear" title="Clear Chat">Clear</button>
-            <button id="btn-chat-close" title="Close">✕</button>
-        </div>
-        <div id="chat-settings" class="chat-settings">
-            <div style="color:#cbd5e1;">Gemini API Key (saved locally in this browser):</div>
-            <input id="inp-gemini-key" type="password" placeholder="AIza..." autocomplete="off">
-            <div class="row">
-                <select id="sel-gemini-model" style="flex:1;">
-                    <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro</option>
-                    <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
-                    <option value="gemini-3-pro-preview">gemini-3-pro-preview</option>
-                    <option value="__custom__">Custom model ID...</option>
+    <div class="app-shell">
+        <header class="topbar">
+            <span class="brand"><span class="brand-mark">✦</span> Eatstitch</span>
+            <div class="topbar-group">
+                <label class="btn" for="file-input" title="Open .svg, .pes, or attach an image">Open</label>
+                <input id="file-input" type="file" accept=".svg,.pes,.pec,.png,.jpg,.jpeg,.webp">
+                <button id="btn-export-pes" class="btn-accent" title="Export Brother .pes embroidery file">Export .pes</button>
+                <button id="btn-save-svg" style="display:none;" title="Save Ink/Stitch-compatible .svg">Save .svg</button>
+            </div>
+            <span class="topbar-sep"></span>
+            <div class="topbar-group">
+                <select id="hoop-select" aria-label="Brother Hoop">
+                    <option value="0">4×4 in (100×100 mm)</option>
+                    <option value="1">5×7 in (130×180 mm)</option>
+                    <option value="2">6×10 in (160×260 mm)</option>
+                    <option value="3">8×12 in (200×300 mm)</option>
                 </select>
-                <button id="btn-refresh-models" title="Fetch available models from your Gemini API key">↻</button>
+                <div class="stats-pill">
+                    <span id="stat-text">Loading...</span>
+                    <span id="hoop-warn" class="badge-warn">OUT OF HOOP</span>
+                </div>
             </div>
-            <input id="inp-gemini-model-custom" type="text" placeholder="Enter custom model ID (e.g. gemini-3-pro-preview)" autocomplete="off" style="display:none;">
-            <div style="color:#94a3b8;font-size:11px;">Nano Banana Art Model (for 🎨 Art concepts):</div>
-            <select id="sel-gemini-image-model">
-                <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
-                <option value="gemini-3.1-flash-image-preview">gemini-3.1-flash-image-preview (Nano Banana 2)</option>
-                <option value="gemini-2.0-flash-exp-image-generation">gemini-2.0-flash-exp-image-generation</option>
-            </select>
-            <div class="row">
-                <button id="btn-save-key" class="btn-accent" style="flex:1;">Save Key &amp; Model</button>
-                <button id="btn-clear-key">Clear Key</button>
+            <div class="topbar-spacer"></div>
+            <div class="topbar-group">
+                <button id="btn-undo" class="btn-ghost btn-icon" disabled title="Undo">↩</button>
+                <button id="btn-redo" class="btn-ghost btn-icon" disabled title="Redo">↪</button>
+                <button id="btn-inspector" class="btn-ghost" title="Layers & Live Stitch Parameters">Layers</button>
+                <button id="btn-chat" class="btn-ghost active" title="Toggle Gemini Copilot Sidebar"><span id="chat-key-dot" class="key-dot"></span>Copilot</button>
             </div>
-            <label class="param-check" style="font-size:12px;">
-                <input id="chk-gemini-vision" type="checkbox">
-                <span>Attach stitch preview snapshot (Vision)</span>
-            </label>
-        </div>
-        <div class="chat-chips">
-            <button class="chat-chip" data-prompt="Diagnose this embroidery design for hoop fit, jump stitches, and density issues.">Diagnose</button>
-            <button class="chat-chip" data-prompt="Fit this design cleanly into the active hoop and optimize stitch order to minimize jumps.">Fit &amp; Optimize</button>
-            <button class="chat-chip" data-prompt="Add a 3 mm satin patch border around the whole design.">Satin Border</button>
-            <button class="chat-chip" data-prompt="Make all fills slightly denser (0.22 mm row spacing) with underlay enabled.">Denser Fill</button>
-        </div>
-        <div id="chat-messages" class="chat-messages">
-            <div class="chat-msg assistant">Open an Ink/Stitch .svg, drop a PNG/JPG to auto-trace, tap 🎨 Art to generate flat-color concept art with Nano Banana, or chat to edit stitches. Every edit can be undone in one tap.</div>
-        </div>
-        <div class="chat-input-bar">
-            <textarea id="chat-input" placeholder="Ask Gemini to edit, or describe art and tap 🎨 Art..." rows="1"></textarea>
-            <button id="btn-chat-art" title="Generate or refine flat-color embroidery concept art with Nano Banana">🎨 Art</button>
-            <button id="btn-chat-send" class="btn-accent">Send</button>
-        </div>
-    </div>
+        </header>
 
-    <div class="hud-bottom">
-        <button id="btn-play">Play</button>
-        <input id="sim-slider" type="range" min="0" max="1000" value="1000">
-        <span id="sim-pct" style="min-width:44px;text-align:right;font-size:13px;">100%</span>
+        <main class="workspace">
+            <section id="stage-pane" class="stage-pane">
+                <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
+                <canvas id="overlay-canvas" oncontextmenu="event.preventDefault()"></canvas>
+
+                <div class="tool-rail" aria-label="Canvas Tools">
+                    <button id="tool-pan" class="active" title="Pan & Zoom (V)">✋</button>
+                    <button id="tool-select" title="Select Element or Drag Region for Gemini Chat (S)">🎯</button>
+                    <div class="rail-sep"></div>
+                    <button id="tool-fit" title="Fit Design to View (R)">⤢</button>
+                    <button id="tool-jumps" class="active" title="Toggle Jump Stitches (J)">✂</button>
+                </div>
+
+                <div id="mode-banner" class="mode-banner">
+                    <span>🎯 Select mode: tap an element or drag a box to attach to Gemini Chat</span>
+                    <button id="btn-exit-select" class="btn-ghost">Done</button>
+                </div>
+
+                <aside id="inspector-panel" class="inspector-panel" aria-label="Design Inspector">
+                    <div class="inspector-section">
+                        <div class="inspector-title"><span>Elements (Tap to Reference)</span></div>
+                        <div id="elements-list" class="elements-list"></div>
+                    </div>
+                    <div id="inspector-fill-section" class="inspector-section">
+                        <div class="inspector-title"><span>Live Fill Parameters</span></div>
+                        <div class="param-row">
+                            <div class="lbl"><span>Row Spacing</span><span id="val-spacing">0.25 mm</span></div>
+                            <input id="inp-spacing" type="range" min="18" max="100" value="25">
+                        </div>
+                        <div class="param-row">
+                            <div class="lbl"><span>Fill Angle</span><span id="val-angle">0°</span></div>
+                            <input id="inp-angle" type="range" min="-90" max="90" value="0">
+                        </div>
+                        <div class="param-row">
+                            <div class="lbl"><span>Stitch Length</span><span id="val-len">3.0 mm</span></div>
+                            <input id="inp-len" type="range" min="15" max="60" value="30">
+                        </div>
+                        <label class="param-check">
+                            <input id="inp-underlay" type="checkbox" checked>
+                            <span>Fill Underlay (Contour + Perp)</span>
+                        </label>
+                    </div>
+                </aside>
+
+                <div class="playback-bar" aria-label="Stitch Simulation">
+                    <button id="btn-play" class="btn-ghost btn-icon" title="Play / Pause Stitch Simulation (Space)">▶</button>
+                    <input id="sim-slider" type="range" min="0" max="1000" value="1000">
+                    <span id="sim-pct" class="sim-pct">100%</span>
+                </div>
+
+                <div id="drop-overlay" class="drop-overlay">
+                    <span>Drop .svg / .pes to open — or drop an image to attach to Chat</span>
+                    <small>PNG, JPG, WEBP images attach cleanly without overwriting your design</small>
+                </div>
+            </section>
+
+            <div id="pane-resizer" class="pane-resizer" title="Drag to resize Copilot sidebar"></div>
+
+            <aside id="chat-sidebar" class="chat-sidebar" aria-label="Gemini Embroidery Copilot">
+                <div class="chat-header">
+                    <span class="chat-title">✦ Gemini Copilot</span>
+                    <button id="btn-chat-settings" class="btn-ghost btn-icon" title="API Key & Default Models">⚙</button>
+                    <button id="btn-chat-clear" class="btn-ghost" title="Start New Conversation">New</button>
+                    <button id="btn-chat-close" class="btn-ghost btn-icon" title="Collapse Sidebar">✕</button>
+                </div>
+
+                <div id="chat-settings" class="chat-settings">
+                    <label class="field-lbl">Gemini API Key (stored locally in this browser)</label>
+                    <input id="inp-gemini-key" type="password" placeholder="AIza..." autocomplete="off">
+                    <label class="field-lbl">Default Text Model</label>
+                    <div class="row">
+                        <select id="sel-gemini-model" style="flex:1;"></select>
+                        <button id="btn-refresh-models" title="Fetch available models from your Gemini API key">↻</button>
+                    </div>
+                    <input id="inp-gemini-model-custom" type="text" placeholder="Enter custom model ID (e.g. gemini-3-pro-preview)" autocomplete="off" style="display:none;">
+                    <label class="field-lbl">Nano Banana Art Model (🎨 Art)</label>
+                    <select id="sel-gemini-image-model">
+                        <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
+                        <option value="gemini-3.1-flash-image-preview">gemini-3.1-flash-image-preview (Nano Banana 2)</option>
+                        <option value="gemini-2.0-flash-exp-image-generation">gemini-2.0-flash-exp-image-generation</option>
+                    </select>
+                    <label class="param-check">
+                        <input id="chk-gemini-vision" type="checkbox">
+                        <span>Always attach full stitch snapshot (Vision)</span>
+                    </label>
+                    <div class="row">
+                        <button id="btn-save-key" class="btn-accent" style="flex:1;">Save Defaults</button>
+                        <button id="btn-clear-key">Clear Key</button>
+                    </div>
+                </div>
+
+                <div class="chat-chips">
+                    <button class="chat-chip" data-prompt="Diagnose this embroidery design for hoop fit, jump stitches, and density issues.">Diagnose</button>
+                    <button class="chat-chip" data-prompt="Fit this design cleanly into the active hoop and optimize stitch order to minimize jumps.">Fit &amp; Optimize</button>
+                    <button class="chat-chip" data-prompt="Add a 3 mm satin patch border around the whole design.">Satin Border</button>
+                    <button class="chat-chip" data-prompt="Make all fills slightly denser (0.22 mm row spacing) with underlay enabled.">Denser Fill</button>
+                </div>
+
+                <div id="chat-messages" class="chat-messages">
+                    <div class="chat-turn assistant">
+                        <div class="chat-bubble">Welcome to Eatstitch Studio. Ask me to generate new embroidery artwork, drop an image to reference or trace, or use 🎯 on the left rail to tap/highlight stitches you want to edit.</div>
+                    </div>
+                </div>
+
+                <div class="composer-wrap">
+                    <div id="add-context-menu" class="add-menu">
+                        <button id="menu-attach-image">🖼 Attach Image (PNG / JPG)</button>
+                        <button id="menu-select-stitch">🎯 Select / Highlight Stitch</button>
+                        <button id="menu-attach-snapshot">📷 Attach Canvas Snapshot</button>
+                    </div>
+                    <input id="chat-image-input" type="file" accept=".png,.jpg,.jpeg,.webp" multiple>
+                    <div id="composer-box" class="composer-box">
+                        <div id="context-strip" class="context-strip"></div>
+                        <textarea id="chat-input" class="composer-input" placeholder="Ask Gemini to edit stitches, drop an image, or select an area with 🎯..." rows="1"></textarea>
+                        <div class="composer-bar">
+                            <button id="btn-add-context" class="btn-ghost btn-icon" title="Add image, stitch selection, or snapshot">+</button>
+                            <select id="sel-msg-model" class="model-pill" aria-label="Model for this message" title="Select Gemini model for this message"></select>
+                            <button id="btn-toggle-vision" class="btn-ghost btn-icon" title="Toggle Vision (attach full canvas snapshot)">👁</button>
+                            <div class="composer-bar-right">
+                                <button id="btn-chat-send" class="btn-accent" title="Send (Enter)">Send</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+        </main>
     </div>
 
     <script>
         var Module = {
             canvas: document.getElementById('canvas'),
             postRun: [function() {
-                syncCanvasSize();
-                refreshStats();
-                requestAnimationFrame(syncCanvasSize);
+                if (window.eatstitchSyncCanvasSize) window.eatstitchSyncCanvasSize();
+                if (window.eatstitchRefreshStats) window.eatstitchRefreshStats();
+                requestAnimationFrame(function() {
+                    if (window.eatstitchSyncCanvasSize) window.eatstitchSyncCanvasSize();
+                });
             }]
         };
-
-        function syncCanvasSize() {
-            var c = document.getElementById('canvas');
-            var rect = c.getBoundingClientRect();
-            var cssW = rect.width || window.innerWidth;
-            var cssH = rect.height || window.innerHeight;
-            var dpr = Math.min(window.devicePixelRatio || 1, 2);
-            var w = Math.max(1, Math.floor(cssW * dpr));
-            var h = Math.max(1, Math.floor(cssH * dpr));
-            c.width = w;
-            c.height = h;
-            if (Module._eatstitch_on_web_resize) {
-                Module._eatstitch_on_web_resize(w, h);
-            }
-        }
-        window.addEventListener('resize', syncCanvasSize);
-        window.addEventListener('orientationchange', function() {
-            requestAnimationFrame(syncCanvasSize);
-            setTimeout(syncCanvasSize, 100);
-        });
-        if (window.visualViewport) {
-            window.visualViewport.addEventListener('resize', syncCanvasSize);
-        }
-
-        function refreshStats() {
-            if (!Module._eatstitch_get_stitch_count) return;
-            var st = Module._eatstitch_get_stitch_count();
-            var col = Module._eatstitch_get_color_count();
-            var w = Module._eatstitch_get_width_mm().toFixed(1);
-            var h = Module._eatstitch_get_height_mm().toFixed(1);
-            var oob = Module._eatstitch_is_out_of_hoop();
-            var hasSvg = Module._eatstitch_has_svg ? Module._eatstitch_has_svg() : 0;
-            if (Module._eatstitch_get_hoop_preset) {
-                document.getElementById('hoop-select').value = String(Module._eatstitch_get_hoop_preset());
-            }
-            document.getElementById('stat-text').textContent = st + ' stitches · ' + col + ' colors · ' + w + '×' + h + ' mm';
-            document.getElementById('hoop-warn').style.display = oob ? 'inline-block' : 'none';
-            var chatOpen = document.getElementById('chat-drawer').classList.contains('open');
-            document.getElementById('params-panel').style.display = (hasSvg && !chatOpen) ? 'flex' : 'none';
-            document.getElementById('btn-save-svg').style.display = hasSvg ? 'inline-block' : 'none';
-            var canUndo = Module._eatstitch_api_can_undo ? Module._eatstitch_api_can_undo() : 0;
-            document.getElementById('btn-undo').disabled = !canUndo;
-        }
-
-        function traceImageToStitches(imgEl, opts) {
-            if (!Module._eatstitch_trace_rgba || !imgEl) return { ok: false, error: 'Tracer not ready.' };
-            var maxDim = 512;
-            var w = imgEl.naturalWidth || imgEl.width;
-            var h = imgEl.naturalHeight || imgEl.height;
-            if (!w || !h) return { ok: false, error: 'Invalid image dimensions.' };
-            if (Math.max(w, h) > maxDim) {
-                var sc = maxDim / Math.max(w, h);
-                w = Math.max(4, Math.round(w * sc));
-                h = Math.max(4, Math.round(h * sc));
-            }
-            var off = document.createElement('canvas');
-            off.width = w;
-            off.height = h;
-            var ctx = off.getContext('2d');
-            ctx.drawImage(imgEl, 0, 0, w, h);
-            var imgData = ctx.getImageData(0, 0, w, h).data;
-            var ptr = Module._malloc(imgData.length);
-            Module.HEAPU8.set(imgData, ptr);
-            var raw = Module.ccall('eatstitch_trace_rgba', 'string', ['number', 'number', 'number', 'string'],
-                [ptr, w, h, JSON.stringify(opts || {})]);
-            Module._free(ptr);
-            var res = {};
-            try { res = JSON.parse(raw); } catch (e) { res = { ok: false, error: raw }; }
-            if (res.ok) {
-                document.getElementById('sim-slider').value = 1000;
-                document.getElementById('sim-pct').textContent = '100%';
-                refreshStats();
-            }
-            return res;
-        }
-
-        function loadFileObject(f) {
-            if (!f) return;
-            var lower = f.name.toLowerCase();
-            if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp')) {
-                var url = URL.createObjectURL(f);
-                var img = new Image();
-                img.onload = function() {
-                    URL.revokeObjectURL(url);
-                    traceImageToStitches(img, { max_colors: 5, doc_name: f.name.replace(/\.[^.]+$/, '') });
-                };
-                img.onerror = function() { URL.revokeObjectURL(url); };
-                img.src = url;
-                return;
-            }
-            var isSvg = lower.endsWith('.svg');
-            f.arrayBuffer().then(function(buf) {
-                var bytes = new Uint8Array(buf);
-                var ptr = Module._malloc(bytes.length);
-                Module.HEAPU8.set(bytes, ptr);
-                var ok = isSvg
-                    ? Module._eatstitch_load_svg_from_web(ptr, bytes.length)
-                    : Module._eatstitch_load_pes_from_web(ptr, bytes.length);
-                Module._free(ptr);
-                if (ok) {
-                    document.getElementById('sim-slider').value = 1000;
-                    document.getElementById('sim-pct').textContent = '100%';
-                    refreshStats();
-                }
-            });
-        }
-
-        document.getElementById('file-input').addEventListener('change', function(e) {
-            loadFileObject(e.target.files[0]);
-            e.target.value = '';
-        });
-
-        window.addEventListener('dragover', function(e) { e.preventDefault(); });
-        window.addEventListener('drop', function(e) {
-            e.preventDefault();
-            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                loadFileObject(e.dataTransfer.files[0]);
-            }
-        });
-
-        function applyFillParams() {
-            if (!Module._eatstitch_update_fill_params) return;
-            var sp = parseInt(document.getElementById('inp-spacing').value, 10) / 100.0;
-            var ang = parseFloat(document.getElementById('inp-angle').value);
-            var len = parseInt(document.getElementById('inp-len').value, 10) / 10.0;
-            var ul = document.getElementById('inp-underlay').checked ? 1 : 0;
-            document.getElementById('val-spacing').textContent = sp.toFixed(2) + ' mm';
-            document.getElementById('val-angle').textContent = Math.round(ang) + '°';
-            document.getElementById('val-len').textContent = len.toFixed(1) + ' mm';
-            Module._eatstitch_update_fill_params(sp, ang, len, ul);
-            refreshStats();
-        }
-        ['inp-spacing', 'inp-angle', 'inp-len', 'inp-underlay'].forEach(function(id) {
-            document.getElementById(id).addEventListener('change', applyFillParams);
-        });
-
-        document.getElementById('hoop-select').addEventListener('change', function(e) {
-            if (Module._eatstitch_set_hoop_preset) {
-                Module._eatstitch_set_hoop_preset(parseInt(e.target.value, 10));
-                refreshStats();
-            }
-        });
-
-        document.getElementById('btn-reset').addEventListener('click', function() {
-            if (Module._eatstitch_reset_camera) Module._eatstitch_reset_camera();
-        });
-
-        var showJumps = true;
-        document.getElementById('btn-jumps').addEventListener('click', function() {
-            showJumps = !showJumps;
-            this.textContent = showJumps ? 'Jumps: On' : 'Jumps: Off';
-            if (Module._eatstitch_set_show_jumps) Module._eatstitch_set_show_jumps(showJumps ? 1 : 0);
-        });
-
-        var playing = false;
-        document.getElementById('btn-play').addEventListener('click', function() {
-            playing = !playing;
-            this.textContent = playing ? 'Pause' : 'Play';
-            if (Module._eatstitch_set_sim_playing) Module._eatstitch_set_sim_playing(playing ? 1 : 0);
-        });
-
-        document.getElementById('sim-slider').addEventListener('input', function(e) {
-            var v = parseInt(e.target.value, 10) / 1000.0;
-            playing = false;
-            document.getElementById('btn-play').textContent = 'Play';
-            document.getElementById('sim-pct').textContent = Math.round(v * 100) + '%';
-            if (Module._eatstitch_set_sim_playing) Module._eatstitch_set_sim_playing(0);
-            if (Module._eatstitch_set_sim_progress) Module._eatstitch_set_sim_progress(v);
-        });
-
-        function triggerDownload(ptr, sz, filename, mime) {
-            if (!ptr || sz <= 0) return;
-            var copy = new Uint8Array(Module.HEAPU8.subarray(ptr, ptr + sz));
-            var blob = new Blob([copy], { type: mime });
-            var url = URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = url;
-            a.download = filename;
-            a.click();
-            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
-        }
-
-        document.getElementById('btn-export-pes').addEventListener('click', function() {
-            if (!Module._eatstitch_export_pes_size) return;
-            var sz = Module._eatstitch_export_pes_size();
-            triggerDownload(Module._eatstitch_export_pes_data(), sz, 'eatstitch_design.pes', 'application/octet-stream');
-        });
-
-        document.getElementById('btn-save-svg').addEventListener('click', function() {
-            if (!Module._eatstitch_export_svg_size) return;
-            var sz = Module._eatstitch_export_svg_size();
-            triggerDownload(Module._eatstitch_export_svg_data(), sz, 'eatstitch_design.svg', 'image/svg+xml');
-        });
-
-        // Multi-touch pan & pinch-zoom for iPad
-        (function() {
-            var c = document.getElementById('canvas');
-            var lastTouches = [];
-            c.addEventListener('touchstart', function(e) {
-                e.preventDefault();
-                lastTouches = Array.from(e.touches);
-            }, { passive: false });
-            c.addEventListener('touchmove', function(e) {
-                e.preventDefault();
-                var dpr = Math.min(window.devicePixelRatio || 1, 2);
-                var cur = Array.from(e.touches);
-                if (cur.length === 1 && lastTouches.length === 1 && Module._eatstitch_pan_touch) {
-                    var dx = (cur[0].clientX - lastTouches[0].clientX) * dpr;
-                    var dy = (cur[0].clientY - lastTouches[0].clientY) * dpr;
-                    Module._eatstitch_pan_touch(dx, dy);
-                } else if (cur.length >= 2 && lastTouches.length >= 2 && Module._eatstitch_zoom_touch) {
-                    var d0 = Math.hypot(lastTouches[1].clientX - lastTouches[0].clientX, lastTouches[1].clientY - lastTouches[0].clientY);
-                    var d1 = Math.hypot(cur[1].clientX - cur[0].clientX, cur[1].clientY - cur[0].clientY);
-                    var mx = 0.5 * (cur[0].clientX + cur[1].clientX) * dpr;
-                    var my = 0.5 * (cur[0].clientY + cur[1].clientY) * dpr;
-                    var pmx = 0.5 * (lastTouches[0].clientX + lastTouches[1].clientX) * dpr;
-                    var pmy = 0.5 * (lastTouches[0].clientY + lastTouches[1].clientY) * dpr;
-                    if (Module._eatstitch_pan_touch) Module._eatstitch_pan_touch(mx - pmx, my - pmy);
-                    if (d0 > 2.0) Module._eatstitch_zoom_touch(d1 / d0, mx, my);
-                }
-                lastTouches = cur;
-            }, { passive: false });
-            c.addEventListener('touchend', function(e) {
-                lastTouches = Array.from(e.touches);
-            });
-        })();
-
-        // Gemini Conversational Copilot (localStorage BYOK + Native Function Calling)
-        (function() {
-            var KEY_STORAGE = 'eatstitch.gemini.apiKey';
-            var MODEL_STORAGE = 'eatstitch.gemini.model';
-            var IMAGE_MODEL_STORAGE = 'eatstitch.gemini.imageModel';
-            var MODELS_CACHE_STORAGE = 'eatstitch.gemini.models';
-            var VISION_STORAGE = 'eatstitch.gemini.vision';
-            var DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-3-pro-preview'];
-            var SYSTEM_INSTRUCTION =
-                'You are the Eatstitch embroidery copilot for an Ink/Stitch-compatible Brother machine embroidery app. ' +
-                'Always inspect the loaded design with tools (get_document_summary, diagnose_design, get_element_details) before assuming element IDs, bounds, or params. ' +
-                'All dimensions are in physical millimeters (mm). ' +
-                'ALWAYS use add_text for lettering/words (pass over_element_id to center text over an element). ' +
-                'ALWAYS prefer add_shape (with replace_id when swapping an existing shape like turning a star into a cross) for standard shapes. ' +
-                'Use fit_to_hoop to scale/center designs into a Brother hoop, add_border for satin/bean/running patch borders, ' +
-                'offset_element for inset/outset contours, boolean_op for Clipper2 union/difference/intersection/xor, ' +
-                'and optimize_stitch_order to group color blocks and minimize jump stitches. ' +
-                'Use add_path/replace_element_path only for custom freeform curves, transform_elements to move/scale/rotate, and delete_elements to remove items. ' +
-                'Keep responses concise and practical, focusing on stitch density, underlay, pull compensation, jump stitches, hoop fit, and Brother thread colors.';
-
-            var drawer = document.getElementById('chat-drawer');
-            var settingsEl = document.getElementById('chat-settings');
-            var messagesEl = document.getElementById('chat-messages');
-            var inputEl = document.getElementById('chat-input');
-            var sendBtn = document.getElementById('btn-chat-send');
-            var artBtn = document.getElementById('btn-chat-art');
-            var keyInput = document.getElementById('inp-gemini-key');
-            var modelSel = document.getElementById('sel-gemini-model');
-            var imageModelSel = document.getElementById('sel-gemini-image-model');
-            var customModelInput = document.getElementById('inp-gemini-model-custom');
-            var visionChk = document.getElementById('chk-gemini-vision');
-            var keyDot = document.getElementById('chat-key-dot');
-
-            var chatHistory = [];
-            var busy = false;
-            var lastConceptImage = null; // { mimeType, base64 } for iterative Nano Banana refinement
-
-            function populateModelSelect(modelNames, selectedModel) {
-                var seen = {};
-                var list = [];
-                (modelNames || []).forEach(function(id) {
-                    if (id && !seen[id]) { seen[id] = true; list.push(id); }
-                });
-                if (selectedModel && !seen[selectedModel]) {
-                    list.unshift(selectedModel);
-                }
-                modelSel.innerHTML = '';
-                list.forEach(function(id) {
-                    var opt = document.createElement('option');
-                    opt.value = id;
-                    opt.textContent = id;
-                    modelSel.appendChild(opt);
-                });
-                var customOpt = document.createElement('option');
-                customOpt.value = '__custom__';
-                customOpt.textContent = 'Custom model ID...';
-                modelSel.appendChild(customOpt);
-                modelSel.value = selectedModel || list[0] || 'gemini-2.5-flash';
-                customModelInput.style.display = (modelSel.value === '__custom__') ? 'block' : 'none';
-            }
-
-            function getSelectedModel() {
-                if (modelSel.value === '__custom__') {
-                    return customModelInput.value.trim() || 'gemini-2.5-flash';
-                }
-                return modelSel.value || 'gemini-2.5-flash';
-            }
-
-            modelSel.addEventListener('change', function() {
-                customModelInput.style.display = (modelSel.value === '__custom__') ? 'block' : 'none';
-                if (modelSel.value === '__custom__') customModelInput.focus();
-            });
-
-            function loadPrefs() {
-                var key = localStorage.getItem(KEY_STORAGE) || '';
-                var model = localStorage.getItem(MODEL_STORAGE) || 'gemini-2.5-flash';
-                var imageModel = localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
-                var vision = localStorage.getItem(VISION_STORAGE) === '1';
-                var cachedModels = DEFAULT_MODELS;
-                try {
-                    var raw = localStorage.getItem(MODELS_CACHE_STORAGE);
-                    if (raw) {
-                        var arr = JSON.parse(raw);
-                        if (Array.isArray(arr) && arr.length > 0) cachedModels = arr;
-                    }
-                } catch (e) {}
-                keyInput.value = key;
-                populateModelSelect(cachedModels, model);
-                imageModelSel.value = imageModel;
-                visionChk.checked = vision;
-                keyDot.classList.toggle('ready', key.length > 0);
-                if (!key) settingsEl.classList.add('open');
-                return { key: key, model: model, imageModel: imageModel, vision: vision };
-            }
-            loadPrefs();
-
-            function appendMsg(cls, text) {
-                var div = document.createElement('div');
-                div.className = cls;
-                div.textContent = text;
-                messagesEl.appendChild(div);
-                messagesEl.scrollTop = messagesEl.scrollHeight;
-                return div;
-            }
-
-            document.getElementById('btn-chat').addEventListener('click', function() {
-                drawer.classList.toggle('open');
-                if (drawer.classList.contains('open') && !(localStorage.getItem(KEY_STORAGE) || '')) {
-                    settingsEl.classList.add('open');
-                }
-                refreshStats();
-            });
-            document.getElementById('btn-chat-close').addEventListener('click', function() {
-                drawer.classList.remove('open');
-                refreshStats();
-            });
-            document.getElementById('btn-chat-settings').addEventListener('click', function() {
-                settingsEl.classList.toggle('open');
-            });
-            document.getElementById('btn-chat-clear').addEventListener('click', function() {
-                chatHistory = [];
-                lastConceptImage = null;
-                messagesEl.innerHTML = '';
-                appendMsg('chat-msg assistant', 'Chat cleared. Ready for your next embroidery request.');
-            });
-            document.getElementById('btn-save-key').addEventListener('click', function() {
-                var k = keyInput.value.trim();
-                var m = getSelectedModel();
-                var im = imageModelSel.value || 'gemini-2.5-flash-image';
-                localStorage.setItem(KEY_STORAGE, k);
-                localStorage.setItem(MODEL_STORAGE, m);
-                localStorage.setItem(IMAGE_MODEL_STORAGE, im);
-                localStorage.setItem(VISION_STORAGE, visionChk.checked ? '1' : '0');
-                keyDot.classList.toggle('ready', k.length > 0);
-                if (k) {
-                    settingsEl.classList.remove('open');
-                    appendMsg('chat-tool', 'API key saved locally (' + m + ' · Art: ' + im + ').');
-                }
-            });
-            document.getElementById('btn-refresh-models').addEventListener('click', async function() {
-                var k = keyInput.value.trim() || (localStorage.getItem(KEY_STORAGE) || '');
-                if (!k) {
-                    appendMsg('chat-msg error', 'Enter your Gemini API key first to fetch available models.');
-                    return;
-                }
-                var btn = this;
-                btn.disabled = true;
-                try {
-                    var r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(k));
-                    var d = await r.json();
-                    if (!r.ok) throw new Error((d && d.error && d.error.message) || ('HTTP ' + r.status));
-                    var names = (d.models || [])
-                        .filter(function(m) {
-                            return m.name && m.name.indexOf('gemini') !== -1 &&
-                                Array.isArray(m.supportedGenerationMethods) &&
-                                m.supportedGenerationMethods.indexOf('generateContent') !== -1;
-                        })
-                        .map(function(m) { return m.name.replace(/^models\//, ''); })
-                        .sort()
-                        .reverse();
-                    if (names.length > 0) {
-                        localStorage.setItem(MODELS_CACHE_STORAGE, JSON.stringify(names));
-                        populateModelSelect(names, getSelectedModel());
-                        appendMsg('chat-tool', 'Loaded ' + names.length + ' Gemini models into the dropdown.');
-                    }
-                } catch (err) {
-                    appendMsg('chat-msg error', 'Failed to list models: ' + (err && err.message ? err.message : String(err)));
-                } finally {
-                    btn.disabled = false;
-                }
-            });
-            document.getElementById('btn-clear-key').addEventListener('click', function() {
-                localStorage.removeItem(KEY_STORAGE);
-                keyInput.value = '';
-                keyDot.classList.remove('ready');
-                appendMsg('chat-tool', 'Saved API key removed from this browser.');
-            });
-            document.getElementById('btn-undo').addEventListener('click', function() {
-                if (Module._eatstitch_api_undo && Module._eatstitch_api_undo()) {
-                    refreshStats();
-                    appendMsg('chat-tool', 'Undid last edit.');
-                }
-            });
-
-            document.querySelectorAll('.chat-chip').forEach(function(chip) {
-                chip.addEventListener('click', function() {
-                    inputEl.value = chip.getAttribute('data-prompt');
-                    sendCurrentPrompt();
-                });
-            });
-
-            function getFunctionDeclarations() {
-                if (!Module._eatstitch_api_declarations_json || !Module.UTF8ToString) return [];
-                try {
-                    return JSON.parse(Module.UTF8ToString(Module._eatstitch_api_declarations_json()));
-                } catch (e) {
-                    return [];
-                }
-            }
-
-            function captureCanvasBase64() {
-                try {
-                    var c = document.getElementById('canvas');
-                    var dataUrl = c.toDataURL('image/jpeg', 0.72);
-                    var idx = dataUrl.indexOf(',');
-                    return idx >= 0 ? dataUrl.slice(idx + 1) : null;
-                } catch (e) {
-                    return null;
-                }
-            }
-
-            function appendConceptCard(mimeType, base64, promptLabel) {
-                var card = document.createElement('div');
-                card.className = 'concept-card';
-
-                var img = document.createElement('img');
-                img.src = 'data:' + mimeType + ';base64,' + base64;
-                img.alt = promptLabel || 'Embroidery concept';
-                card.appendChild(img);
-
-                var actions = document.createElement('div');
-                actions.className = 'concept-actions';
-
-                var colorSel = document.createElement('select');
-                [3, 4, 5, 6, 7].forEach(function(n) {
-                    var o = document.createElement('option');
-                    o.value = String(n);
-                    o.textContent = n + ' colors';
-                    if (n === 5) o.selected = true;
-                    colorSel.appendChild(o);
-                });
-                actions.appendChild(colorSel);
-
-                var btnTrace = document.createElement('button');
-                btnTrace.textContent = 'Trace to Stitches';
-                btnTrace.addEventListener('click', function() {
-                    var res = traceImageToStitches(img, {
-                        max_colors: parseInt(colorSel.value, 10) || 5,
-                        doc_name: 'Nano Banana Concept'
-                    });
-                    if (res.ok) {
-                        appendMsg('chat-tool', '✦ Traced ' + (res.created_ids ? res.created_ids.length : 0) +
-                            ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches (' +
-                            (res.traced_width_mm || 0).toFixed(1) + '×' + (res.traced_height_mm || 0).toFixed(1) + ' mm)');
-                    } else {
-                        appendMsg('chat-msg error', 'Trace failed: ' + (res.error || 'Unknown error'));
-                    }
-                });
-                actions.appendChild(btnTrace);
-
-                var btnDigitize = document.createElement('button');
-                btnDigitize.className = 'btn-accent';
-                btnDigitize.textContent = 'Trace + AI Digitize';
-                btnDigitize.addEventListener('click', function() {
-                    var res = traceImageToStitches(img, {
-                        max_colors: parseInt(colorSel.value, 10) || 5,
-                        doc_name: 'Nano Banana Concept'
-                    });
-                    if (!res.ok) {
-                        appendMsg('chat-msg error', 'Trace failed: ' + (res.error || 'Unknown error'));
-                        return;
-                    }
-                    appendMsg('chat-tool', '✦ Traced ' + (res.created_ids ? res.created_ids.length : 0) +
-                        ' layers · running AI digitizing pass...');
-                    var thinNote = (res.thin_outline_ids && res.thin_outline_ids.length > 0)
-                        ? (' Candidate thin outline layers: ' + JSON.stringify(res.thin_outline_ids) + '.')
-                        : '';
-                    var digitizePrompt =
-                        'I just auto-traced this concept image into embroidery layers (' + JSON.stringify(res.layers || []) + ').' +
-                        thinNote +
-                        ' Please inspect the design (diagnose_design), optimize stitch order to reduce jump stitches, ' +
-                        'convert any obvious thin outline layers to bean/running stitch if appropriate, ensure it fits the active hoop, ' +
-                        'and summarize the digitized result.';
-                    inputEl.value = digitizePrompt;
-                    sendCurrentPrompt(true);
-                });
-                actions.appendChild(btnDigitize);
-
-                var btnNew = document.createElement('button');
-                btnNew.textContent = 'New Concept';
-                btnNew.title = 'Clear reference image so the next 🎨 Art starts fresh';
-                btnNew.addEventListener('click', function() {
-                    lastConceptImage = null;
-                    appendMsg('chat-tool', 'Concept reference cleared — next 🎨 Art will start from scratch.');
-                });
-                actions.appendChild(btnNew);
-
-                card.appendChild(actions);
-                messagesEl.appendChild(card);
-                messagesEl.scrollTop = messagesEl.scrollHeight;
-            }
-
-            async function generateConceptArt() {
-                if (busy) return;
-                var text = inputEl.value.trim();
-                if (!text) {
-                    appendMsg('chat-msg error', 'Describe the embroidery artwork you want, then tap 🎨 Art.');
-                    return;
-                }
-                var prefs = loadPrefs();
-                if (!prefs.key) {
-                    settingsEl.classList.add('open');
-                    appendMsg('chat-msg error', 'Please enter and save your Gemini API key above first.');
-                    return;
-                }
-
-                inputEl.value = '';
-                var isRefine = !!lastConceptImage;
-                appendMsg('chat-msg user', (isRefine ? '🎨 Refine art: ' : '🎨 Generate art: ') + text);
-                var thinkingEl = appendMsg('chat-msg assistant', 'Generating flat-color embroidery concept with Nano Banana...');
-                busy = true;
-                sendBtn.disabled = true;
-                artBtn.disabled = true;
-
-                try {
-                    var parts = [];
-                    if (isRefine) {
-                        parts.push({ inlineData: { mimeType: lastConceptImage.mimeType, data: lastConceptImage.base64 } });
-                        parts.push({
-                            text: 'Edit this flat-color embroidery concept artwork: ' + text +
-                                '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), ' +
-                                'bold simple shapes, NO gradients, NO shading, NO drop shadows, NO realistic 3D thread texture.'
-                        });
-                    } else {
-                        parts.push({
-                            text: 'Flat 2D vector enamel-pin / screenprint emblem artwork of: ' + text +
-                                '. STRICT REQUIREMENTS for clean embroidery tracing: use at most 5 solid flat colors with sharp crisp edges; ' +
-                                'pure solid white background (#FFFFFF) with generous margin around the centered subject; ' +
-                                'bold simple shapes (no tiny speckles or thin hairlines); ' +
-                                'NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless requested.'
-                        });
-                    }
-
-                    var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-                        encodeURIComponent(prefs.imageModel) + ':generateContent?key=' + encodeURIComponent(prefs.key);
-
-                    var resp = await fetch(endpoint, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            contents: [{ role: 'user', parts: parts }],
-                            generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
-                        })
-                    });
-                    var data = await resp.json();
-                    if (!resp.ok) {
-                        throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
-                    }
-                    var cand = data.candidates && data.candidates[0];
-                    var outParts = (cand && cand.content && cand.content.parts) || [];
-                    var imgData = null;
-                    var caption = [];
-                    for (var i = 0; i < outParts.length; i++) {
-                        if (outParts[i].text) caption.push(outParts[i].text);
-                        if (outParts[i].inlineData && outParts[i].inlineData.data) {
-                            imgData = {
-                                mimeType: outParts[i].inlineData.mimeType || 'image/png',
-                                base64: outParts[i].inlineData.data
-                            };
-                        }
-                    }
-                    thinkingEl.remove();
-                    if (!imgData) {
-                        appendMsg('chat-msg error', caption.join('\n') || 'Model did not return an image. Check Image Model in settings.');
-                    } else {
-                        lastConceptImage = imgData;
-                        appendConceptCard(imgData.mimeType, imgData.base64, text);
-                        if (caption.length > 0) appendMsg('chat-msg assistant', caption.join('\n'));
-                    }
-                } catch (err) {
-                    thinkingEl.remove();
-                    appendMsg('chat-msg error', 'Nano Banana error: ' + (err && err.message ? err.message : String(err)));
-                } finally {
-                    busy = false;
-                    sendBtn.disabled = false;
-                    artBtn.disabled = false;
-                    messagesEl.scrollTop = messagesEl.scrollHeight;
-                }
-            }
-
-            async function sendCurrentPrompt(forceVision) {
-                if (busy) return;
-                var text = inputEl.value.trim();
-                if (!text) return;
-
-                var prefs = loadPrefs();
-                if (!prefs.key) {
-                    settingsEl.classList.add('open');
-                    appendMsg('chat-msg error', 'Please enter and save your Gemini API key above to start chatting.');
-                    return;
-                }
-
-                inputEl.value = '';
-                appendMsg('chat-msg user', text);
-                var thinkingEl = appendMsg('chat-msg assistant', 'Thinking...');
-                busy = true;
-                sendBtn.disabled = true;
-                artBtn.disabled = true;
-
-                var userParts = [{ text: text }];
-                if (prefs.vision || forceVision === true) {
-                    var b64 = captureCanvasBase64();
-                    if (b64) {
-                        userParts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
-                    }
-                }
-                chatHistory.push({ role: 'user', parts: userParts });
-                if (chatHistory.length > 24) chatHistory = chatHistory.slice(-24);
-
-                var decls = getFunctionDeclarations();
-                var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-                    encodeURIComponent(prefs.model) + ':generateContent?key=' + encodeURIComponent(prefs.key);
-
-                if (Module._eatstitch_api_begin_transaction) Module._eatstitch_api_begin_transaction();
-
-                try {
-                    var finalReply = '';
-                    for (var round = 0; round < 6; round++) {
-                        var resp = await fetch(endpoint, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                contents: chatHistory,
-                                systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
-                                tools: [{ functionDeclarations: decls }],
-                                generationConfig: { temperature: 0.25 }
-                            })
-                        });
-
-                        var data = await resp.json();
-                        if (!resp.ok) {
-                            throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
-                        }
-                        var cand = data.candidates && data.candidates[0];
-                        var content = cand && cand.content;
-                        var parts = (content && content.parts) || [];
-                        if (content) chatHistory.push(content);
-
-                        var fnResponses = [];
-                        var textChunks = [];
-                        for (var i = 0; i < parts.length; i++) {
-                            if (parts[i].text) textChunks.push(parts[i].text);
-                            if (parts[i].functionCall) {
-                                var fc = parts[i].functionCall;
-                                var rawRes = Module.ccall('eatstitch_api_call', 'string', ['string', 'string'],
-                                    [fc.name, JSON.stringify(fc.args || {})]);
-                                var parsedRes = {};
-                                try { parsedRes = JSON.parse(rawRes); } catch (e) { parsedRes = { raw: rawRes }; }
-                                var stInfo = parsedRes.stats ? (' · ' + parsedRes.stats.stitch_count + ' stitches') : '';
-                                appendMsg('chat-tool', '⚙ ' + fc.name + (parsedRes.ok ? ' ✓' : ' ✗') + stInfo);
-                                fnResponses.push({
-                                    functionResponse: { name: fc.name, response: parsedRes }
-                                });
-                            }
-                        }
-
-                        if (fnResponses.length === 0) {
-                            finalReply = textChunks.join('\n') || 'Done.';
-                            break;
-                        }
-                        chatHistory.push({ role: 'user', parts: fnResponses });
-                    }
-
-                    if (Module._eatstitch_api_commit_transaction) Module._eatstitch_api_commit_transaction();
-                    thinkingEl.textContent = finalReply || 'Completed embroidery updates.';
-                    refreshStats();
-                } catch (err) {
-                    if (Module._eatstitch_api_rollback_transaction) Module._eatstitch_api_rollback_transaction();
-                    thinkingEl.remove();
-                    appendMsg('chat-msg error', 'Gemini error: ' + (err && err.message ? err.message : String(err)));
-                    refreshStats();
-                } finally {
-                    busy = false;
-                    sendBtn.disabled = false;
-                    artBtn.disabled = false;
-                    messagesEl.scrollTop = messagesEl.scrollHeight;
-                }
-            }
-
-            sendBtn.addEventListener('click', function() { sendCurrentPrompt(false); });
-            artBtn.addEventListener('click', generateConceptArt);
-            inputEl.addEventListener('keydown', function(e) {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    sendCurrentPrompt(false);
-                }
-            });
-        })();
     </script>
+    <script src="./eatstitch_ui.js"></script>
     {{{ SCRIPT }}}
 </body>
 </html>

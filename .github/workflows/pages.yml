@@ -51,12 +51,16 @@ jobs:
           cp -f build-web/eatstitch.html dist/
           cp -f build-web/eatstitch.js dist/
           cp -f build-web/eatstitch.wasm dist/
+          cp -f build-web/eatstitch_ui.css dist/
+          cp -f build-web/eatstitch_ui.js dist/
 
           # Standalone WebGL2 fallback (auto-redirected when WebGPU is unavailable)
           cp -f build-webgl/index.html dist/webgl/
           cp -f build-webgl/eatstitch.html dist/webgl/
           cp -f build-webgl/eatstitch.js dist/webgl/
           cp -f build-webgl/eatstitch.wasm dist/webgl/
+          cp -f build-webgl/eatstitch_ui.css dist/webgl/
+          cp -f build-webgl/eatstitch_ui.js dist/webgl/
 
           # Disable Jekyll processing on GitHub Pages
           touch dist/.nojekyll

@@ -305,6 +305,17 @@ bool EmbroideryAPI::redo() {
     return true;
 }
 
+bool EmbroideryAPI::rollback_to_depth(int target_depth) {
+    if (target_depth < 0) target_depth = 0;
+    if (static_cast<int>(undo_stack_.size()) <= target_depth) return false;
+    bool any = false;
+    while (static_cast<int>(undo_stack_.size()) > target_depth) {
+        if (!undo()) break;
+        any = true;
+    }
+    return any;
+}
+
 void EmbroideryAPI::restitch_and_notify(bool recenter_camera) {
     if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg && hooks_.plan) {
         // When API edits element params directly, disable global override toggle so per-element edits show cleanly.

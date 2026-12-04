@@ -46,9 +46,11 @@ public:
     // Undo / Redo history
     bool can_undo() const noexcept { return !undo_stack_.empty(); }
     bool can_redo() const noexcept { return !redo_stack_.empty(); }
+    int undo_depth() const noexcept { return static_cast<int>(undo_stack_.size()); }
     void clear_history();
     bool undo();
     bool redo();
+    bool rollback_to_depth(int target_depth);
 
     // Execute a named tool with JSON arguments.
     json::Value call_tool(const std::string& name, const json::Value& args);

@@ -1,0 +1,1658 @@
+/* Eatstitch — Shared Antigravity-Style Studio UI & Hybrid Stitch Selection */
+(function() {
+    'use strict';
+
+    // -------------------------------------------------------------------------
+    // 1. Keyboard Focus Isolation (MUST run before Emscripten GLFW init)
+    // -------------------------------------------------------------------------
+    function isEditableElement(el) {
+        if (!el) return false;
+        var tag = el.tagName;
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+    }
+
+    ['keydown', 'keyup', 'keypress'].forEach(function(evtName) {
+        window.addEventListener(evtName, function(e) {
+            var chatInput = document.getElementById('chat-input');
+            if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+                if (evtName === 'keydown' && e.target === chatInput && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    var sendBtn = document.getElementById('btn-chat-send');
+                    if (sendBtn && !sendBtn.disabled) sendBtn.click();
+                    return;
+                }
+                // Stop propagation to Emscripten's GLFW window capture listener
+                // WITHOUT calling preventDefault(), so Backspace/Delete/Space/Arrows work natively.
+                e.stopImmediatePropagation();
+            }
+        }, true);
+    });
+
+    // -------------------------------------------------------------------------
+    // 2. Main UI Bootstrapper (called after DOM is ready)
+    // -------------------------------------------------------------------------
+    function initEatstitchUI() {
+        var canvas = document.getElementById('canvas');
+        var overlay = document.getElementById('overlay-canvas');
+        var overlayCtx = overlay ? overlay.getContext('2d') : null;
+        var stagePane = document.getElementById('stage-pane');
+        var chatSidebar = document.getElementById('chat-sidebar');
+        var resizer = document.getElementById('pane-resizer');
+        var inspectorPanel = document.getElementById('inspector-panel');
+        var modeBanner = document.getElementById('mode-banner');
+        var dropOverlay = document.getElementById('drop-overlay');
+
+        // State
+        var toolMode = 'pan'; // 'pan' | 'select'
+        var showJumps = true;
+        var playing = false;
+        var pendingContexts = []; // { id, kind: 'element'|'region'|'jump'|'image', label, data, previewUrl }
+        var ctxCounter = 0;
+        var dragBox = null; // { x0, y0, x1, y1 } in CSS px relative to overlay
+        var currentElements = [];
+
+        // ---------------------------------------------------------------------
+        // Canvas Sizing (WebGL2/WebGPU + 2D Overlay)
+        // ---------------------------------------------------------------------
+        function syncCanvasSize() {
+            if (!canvas || !stagePane) return;
+            var rect = stagePane.getBoundingClientRect();
+            var cssW = Math.max(1, rect.width || window.innerWidth);
+            var cssH = Math.max(1, rect.height || window.innerHeight);
+            var dpr = Math.min(window.devicePixelRatio || 1, 2);
+            var w = Math.max(1, Math.floor(cssW * dpr));
+            var h = Math.max(1, Math.floor(cssH * dpr));
+            if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+            }
+            if (overlay && (overlay.width !== w || overlay.height !== h)) {
+                overlay.width = w;
+                overlay.height = h;
+            }
+            if (window.Module && window.Module._eatstitch_on_web_resize) {
+                window.Module._eatstitch_on_web_resize(w, h);
+            }
+        }
+        window.eatstitchSyncCanvasSize = syncCanvasSize;
+
+        window.addEventListener('resize', syncCanvasSize);
+        window.addEventListener('orientationchange', function() {
+            requestAnimationFrame(syncCanvasSize);
+            setTimeout(syncCanvasSize, 120);
+        });
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', syncCanvasSize);
+        }
+
+        // ---------------------------------------------------------------------
+        // Docked Sidebar Resizer & Collapse
+        // ---------------------------------------------------------------------
+        if (resizer && chatSidebar) {
+            var resizing = false;
+            resizer.addEventListener('pointerdown', function(e) {
+                resizing = true;
+                resizer.classList.add('dragging');
+                resizer.setPointerCapture(e.pointerId);
+            });
+            resizer.addEventListener('pointermove', function(e) {
+                if (!resizing) return;
+                var w = Math.max(300, Math.min(600, window.innerWidth - e.clientX));
+                chatSidebar.style.width = w + 'px';
+                syncCanvasSize();
+            });
+            resizer.addEventListener('pointerup', function(e) {
+                if (!resizing) return;
+                resizing = false;
+                resizer.classList.remove('dragging');
+                try { resizer.releasePointerCapture(e.pointerId); } catch (_) {}
+                syncCanvasSize();
+            });
+        }
+
+        function setChatOpen(open) {
+            if (!chatSidebar) return;
+            chatSidebar.classList.toggle('collapsed', !open);
+            if (resizer) resizer.classList.toggle('hidden', !open);
+            var btnChat = document.getElementById('btn-chat');
+            if (btnChat) btnChat.classList.toggle('active', open);
+            requestAnimationFrame(syncCanvasSize);
+        }
+
+        // ---------------------------------------------------------------------
+        // Stats & Elements Inspector Refresh
+        // ---------------------------------------------------------------------
+        function getCamera() {
+            if (!window.Module || !window.Module._eatstitch_get_camera_json || !window.Module.UTF8ToString) return null;
+            try {
+                return JSON.parse(window.Module.UTF8ToString(window.Module._eatstitch_get_camera_json()));
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function refreshElementsList() {
+            var listEl = document.getElementById('elements-list');
+            if (!listEl) return;
+            currentElements = [];
+            if (window.Module && window.Module._eatstitch_get_elements_json && window.Module.UTF8ToString) {
+                try {
+                    currentElements = JSON.parse(window.Module.UTF8ToString(window.Module._eatstitch_get_elements_json()));
+                } catch (_) {
+                    currentElements = [];
+                }
+            }
+            listEl.innerHTML = '';
+            if (currentElements.length === 0) {
+                var empty = document.createElement('div');
+                empty.style.cssText = 'color:#6c798c;font-size:11.5px;padding:4px 2px;';
+                empty.textContent = 'No editable SVG layers loaded.';
+                listEl.appendChild(empty);
+                return;
+            }
+            var selectedIds = {};
+            pendingContexts.forEach(function(c) {
+                if (c.kind === 'element' && c.data && c.data.id) selectedIds[c.data.id] = true;
+            });
+            currentElements.forEach(function(el) {
+                var btn = document.createElement('button');
+                btn.className = 'element-item' + (selectedIds[el.id] ? ' selected' : '');
+                btn.title = 'Click to reference #' + el.id + ' in Gemini Chat';
+                btn.innerHTML =
+                    '<span class="swatch" style="background:' + (el.color || '#888') + '"></span>' +
+                    '<span class="element-name">' + escapeHtml(el.id || 'unnamed') + '</span>' +
+                    '<span class="element-kind">' + escapeHtml(el.kind || 'fill') + '</span>';
+                btn.addEventListener('click', function() {
+                    toggleElementContext(el);
+                });
+                listEl.appendChild(btn);
+            });
+        }
+
+        function refreshStats() {
+            var M = window.Module;
+            if (!M || !M._eatstitch_get_stitch_count) return;
+            var st = M._eatstitch_get_stitch_count();
+            var col = M._eatstitch_get_color_count();
+            var w = M._eatstitch_get_width_mm().toFixed(1);
+            var h = M._eatstitch_get_height_mm().toFixed(1);
+            var oob = M._eatstitch_is_out_of_hoop();
+            var hasSvg = M._eatstitch_has_svg ? M._eatstitch_has_svg() : 0;
+
+            if (M._eatstitch_get_hoop_preset) {
+                document.getElementById('hoop-select').value = String(M._eatstitch_get_hoop_preset());
+            }
+            document.getElementById('stat-text').textContent =
+                st.toLocaleString() + ' stitches · ' + col + ' colors · ' + w + '×' + h + ' mm';
+            document.getElementById('hoop-warn').style.display = oob ? 'inline-block' : 'none';
+            document.getElementById('btn-save-svg').style.display = hasSvg ? 'inline-flex' : 'none';
+
+            var fillSection = document.getElementById('inspector-fill-section');
+            if (fillSection) fillSection.style.display = hasSvg ? 'flex' : 'none';
+
+            var canUndo = M._eatstitch_api_can_undo ? M._eatstitch_api_can_undo() : 0;
+            var canRedo = M._eatstitch_api_can_redo ? M._eatstitch_api_can_redo() : 0;
+            document.getElementById('btn-undo').disabled = !canUndo;
+            document.getElementById('btn-redo').disabled = !canRedo;
+
+            refreshElementsList();
+        }
+        window.eatstitchRefreshStats = refreshStats;
+
+        function escapeHtml(s) {
+            return String(s).replace(/[&<>"']/g, function(ch) {
+                return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+            });
+        }
+
+        // ---------------------------------------------------------------------
+        // Tool Mode (Pan vs Hybrid Select / Highlight)
+        // ---------------------------------------------------------------------
+        function setToolMode(mode) {
+            toolMode = mode;
+            if (overlay) overlay.classList.toggle('select-mode', mode === 'select');
+            if (modeBanner) modeBanner.classList.toggle('visible', mode === 'select');
+            var bPan = document.getElementById('tool-pan');
+            var bSel = document.getElementById('tool-select');
+            if (bPan) bPan.classList.toggle('active', mode === 'pan');
+            if (bSel) bSel.classList.toggle('active', mode === 'select');
+        }
+
+        document.getElementById('tool-pan').addEventListener('click', function() { setToolMode('pan'); });
+        document.getElementById('tool-select').addEventListener('click', function() {
+            setToolMode(toolMode === 'select' ? 'pan' : 'select');
+        });
+        document.getElementById('btn-exit-select').addEventListener('click', function() { setToolMode('pan'); });
+        document.getElementById('tool-fit').addEventListener('click', function() {
+            if (window.Module && window.Module._eatstitch_reset_camera) window.Module._eatstitch_reset_camera();
+        });
+        document.getElementById('tool-jumps').addEventListener('click', function() {
+            showJumps = !showJumps;
+            this.classList.toggle('active', showJumps);
+            if (window.Module && window.Module._eatstitch_set_show_jumps) {
+                window.Module._eatstitch_set_show_jumps(showJumps ? 1 : 0);
+            }
+        });
+
+        // Keyboard shortcuts when canvas is focused
+        window.addEventListener('keydown', function(e) {
+            if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === 'v' || e.key === 'V') setToolMode('pan');
+            else if (e.key === 's' || e.key === 'S') setToolMode('select');
+            else if (e.key === 'Escape') {
+                if (toolMode === 'select') setToolMode('pan');
+                else if (pendingContexts.length > 0) {
+                    pendingContexts = pendingContexts.filter(function(c) { return c.kind === 'image'; });
+                    renderContextStrip();
+                    refreshElementsList();
+                }
+            }
+        });
+
+        // Blur text fields when clicking canvas
+        [canvas, overlay].forEach(function(el) {
+            if (!el) return;
+            el.addEventListener('pointerdown', function() {
+                if (isEditableElement(document.activeElement)) {
+                    document.activeElement.blur();
+                }
+            });
+        });
+
+        // ---------------------------------------------------------------------
+        // Pending Context Chips (Elements, Regions, Jumps, Images)
+        // ---------------------------------------------------------------------
+        var contextStrip = document.getElementById('context-strip');
+
+        function addContextItem(item) {
+            item.uid = ++ctxCounter;
+            pendingContexts.push(item);
+            renderContextStrip();
+            refreshElementsList();
+            setChatOpen(true);
+        }
+
+        function removeContextItem(uid) {
+            pendingContexts = pendingContexts.filter(function(c) { return c.uid !== uid; });
+            renderContextStrip();
+            refreshElementsList();
+        }
+
+        function toggleElementContext(el) {
+            var existing = pendingContexts.find(function(c) {
+                return c.kind === 'element' && c.data && c.data.id === el.id;
+            });
+            if (existing) {
+                removeContextItem(existing.uid);
+                return;
+            }
+            var dims = (el.width_mm && el.height_mm)
+                ? (' · ' + el.width_mm.toFixed(1) + '×' + el.height_mm.toFixed(1) + ' mm')
+                : '';
+            addContextItem({
+                kind: 'element',
+                label: '#' + el.id + ' (' + el.kind + dims + ')',
+                data: el
+            });
+        }
+
+        function renderContextStrip() {
+            if (!contextStrip) return;
+            contextStrip.innerHTML = '';
+            contextStrip.classList.toggle('has-items', pendingContexts.length > 0);
+
+            pendingContexts.forEach(function(item) {
+                var chip = document.createElement('div');
+                chip.className = 'ctx-chip kind-' + item.kind;
+
+                if (item.previewUrl) {
+                    var img = document.createElement('img');
+                    img.src = item.previewUrl;
+                    img.alt = item.label;
+                    chip.appendChild(img);
+                } else {
+                    var icon = document.createElement('span');
+                    icon.textContent = item.kind === 'element' ? '🎯' : (item.kind === 'jump' ? '✂' : '⬚');
+                    chip.appendChild(icon);
+                }
+
+                var lbl = document.createElement('span');
+                lbl.className = 'ctx-label';
+                lbl.textContent = item.label;
+                lbl.title = item.label;
+                chip.appendChild(lbl);
+
+                if (item.kind === 'image' && item.data && item.data.base64) {
+                    var traceBtn = document.createElement('button');
+                    traceBtn.className = 'ctx-action';
+                    traceBtn.textContent = 'Trace';
+                    traceBtn.title = 'Auto-trace this image directly to stitches';
+                    traceBtn.addEventListener('click', function(ev) {
+                        ev.stopPropagation();
+                        var tmp = new Image();
+                        tmp.onload = function() {
+                            var res = traceImageToStitches(tmp, { max_colors: 5, doc_name: item.label.replace(/\.[^.]+$/, '') });
+                            if (res.ok) {
+                                appendNotice('Traced ' + item.label + ' → ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches.');
+                            } else {
+                                appendError('Trace failed: ' + (res.error || 'Unknown error'));
+                            }
+                        };
+                        tmp.src = item.previewUrl;
+                    });
+                    chip.appendChild(traceBtn);
+                }
+
+                var rm = document.createElement('button');
+                rm.className = 'ctx-remove';
+                rm.textContent = '✕';
+                rm.title = 'Remove context';
+                rm.addEventListener('click', function(ev) {
+                    ev.stopPropagation();
+                    removeContextItem(item.uid);
+                });
+                chip.appendChild(rm);
+
+                contextStrip.appendChild(chip);
+            });
+        }
+
+        // ---------------------------------------------------------------------
+        // Hybrid Select / Region Highlight on Overlay Canvas
+        // ---------------------------------------------------------------------
+        function captureCroppedCanvasBase64(cssX0, cssY0, cssX1, cssY1) {
+            try {
+                var rect = canvas.getBoundingClientRect();
+                var sx = canvas.width / Math.max(1, rect.width);
+                var sy = canvas.height / Math.max(1, rect.height);
+                var rx0 = Math.min(cssX0, cssX1) * sx;
+                var ry0 = Math.min(cssY0, cssY1) * sy;
+                var rx1 = Math.max(cssX0, cssX1) * sx;
+                var ry1 = Math.max(cssY0, cssY1) * sy;
+
+                // Include generous context padding around the highlighted box so Gemini sees surroundings
+                var pad = Math.max(48, Math.max(rx1 - rx0, ry1 - ry0) * 0.45);
+                var cx0 = Math.max(0, Math.floor(rx0 - pad));
+                var cy0 = Math.max(0, Math.floor(ry0 - pad));
+                var cx1 = Math.min(canvas.width, Math.ceil(rx1 + pad));
+                var cy1 = Math.min(canvas.height, Math.ceil(ry1 + pad));
+                var cw = Math.max(16, cx1 - cx0);
+                var ch = Math.max(16, cy1 - cy0);
+
+                var out = document.createElement('canvas');
+                var maxOut = 640;
+                var scale = Math.min(1, maxOut / Math.max(cw, ch));
+                out.width = Math.max(16, Math.round(cw * scale));
+                out.height = Math.max(16, Math.round(ch * scale));
+                var ctx = out.getContext('2d');
+                ctx.drawImage(canvas, cx0, cy0, cw, ch, 0, 0, out.width, out.height);
+
+                // Draw the user's exact highlight rectangle onto the cropped snapshot
+                var bx = (rx0 - cx0) * scale;
+                var by = (ry0 - cy0) * scale;
+                var bw = (rx1 - rx0) * scale;
+                var bh = (ry1 - ry0) * scale;
+                ctx.strokeStyle = '#c084fc';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(bx, by, bw, bh);
+                ctx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+                ctx.fillRect(bx, by, bw, bh);
+
+                var dataUrl = out.toDataURL('image/jpeg', 0.82);
+                return { dataUrl: dataUrl, base64: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/jpeg' };
+            } catch (_) {
+                return null;
+            }
+        }
+
+        if (overlay) {
+            var selDown = false;
+            var selStart = null;
+
+            overlay.addEventListener('pointerdown', function(e) {
+                if (toolMode !== 'select') return;
+                e.preventDefault();
+                var r = overlay.getBoundingClientRect();
+                selDown = true;
+                selStart = { x: e.clientX - r.left, y: e.clientY - r.top };
+                dragBox = { x0: selStart.x, y0: selStart.y, x1: selStart.x, y1: selStart.y };
+                try { overlay.setPointerCapture(e.pointerId); } catch (_) {}
+            });
+
+            overlay.addEventListener('pointermove', function(e) {
+                if (!selDown || !dragBox) return;
+                e.preventDefault();
+                var r = overlay.getBoundingClientRect();
+                dragBox.x1 = e.clientX - r.left;
+                dragBox.y1 = e.clientY - r.top;
+            });
+
+            overlay.addEventListener('pointerup', function(e) {
+                if (!selDown || !dragBox) return;
+                e.preventDefault();
+                selDown = false;
+                try { overlay.releasePointerCapture(e.pointerId); } catch (_) {}
+
+                var r = overlay.getBoundingClientRect();
+                var sx = overlay.width / Math.max(1, r.width);
+                var sy = overlay.height / Math.max(1, r.height);
+                var dx = Math.abs(dragBox.x1 - dragBox.x0);
+                var dy = Math.abs(dragBox.y1 - dragBox.y0);
+                var box = dragBox;
+                dragBox = null;
+
+                var M = window.Module;
+                if (!M) return;
+
+                if (dx < 8 && dy < 8) {
+                    // Tap-to-pick element or jump stitch
+                    if (!M._eatstitch_pick_at_pixel || !M.UTF8ToString) return;
+                    var raw = M.UTF8ToString(M._eatstitch_pick_at_pixel(box.x0 * sx, box.y0 * sy));
+                    var picked = null;
+                    try { picked = JSON.parse(raw); } catch (_) {}
+                    if (picked && picked.hit) {
+                        if (picked.type === 'element' && picked.element) {
+                            toggleElementContext(picked.element);
+                        } else if (picked.type === 'jump') {
+                            addContextItem({
+                                kind: 'jump',
+                                label: 'Jump #' + (picked.block_index + 1) + ' (' + picked.length_mm.toFixed(1) + ' mm)',
+                                data: picked
+                            });
+                        }
+                    }
+                } else {
+                    // Dragged Region Highlight
+                    if (!M._eatstitch_query_region_pixels || !M.UTF8ToString) return;
+                    var rawReg = M.UTF8ToString(M._eatstitch_query_region_pixels(
+                        box.x0 * sx, box.y0 * sy, box.x1 * sx, box.y1 * sy));
+                    var reg = null;
+                    try { reg = JSON.parse(rawReg); } catch (_) {}
+                    if (!reg) return;
+                    var snap = captureCroppedCanvasBase64(box.x0, box.y0, box.x1, box.y1);
+                    var nEl = (reg.elements && reg.elements.length) || 0;
+                    var lbl = 'Region ' + reg.width_mm.toFixed(0) + '×' + reg.height_mm.toFixed(0) + ' mm' +
+                        (nEl > 0 ? (' · ' + nEl + (nEl === 1 ? ' el' : ' els')) : '');
+                    addContextItem({
+                        kind: 'region',
+                        label: lbl,
+                        previewUrl: snap ? snap.dataUrl : null,
+                        data: {
+                            region: reg,
+                            snapshot: snap
+                        }
+                    });
+                }
+            });
+        }
+
+        // Overlay Render Loop (keeps vector highlights & region boxes synced to camera)
+        function mmToOverlayPx(cam, mx, my) {
+            return [
+                0.5 * cam.vw + (mx - cam.cx) * cam.px_per_mm,
+                0.5 * cam.vh + (my - cam.cy) * cam.px_per_mm
+            ];
+        }
+
+        function drawOverlayFrame() {
+            if (overlayCtx && overlay) {
+                overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+                var hasVisual = dragBox || pendingContexts.some(function(c) {
+                    return c.kind === 'element' || c.kind === 'region' || c.kind === 'jump';
+                });
+                if (hasVisual) {
+                    var cam = getCamera();
+                    var dpr = overlay.width / Math.max(1, overlay.getBoundingClientRect().width || overlay.width);
+
+                    if (cam) {
+                        pendingContexts.forEach(function(item) {
+                            if (item.kind === 'element' && item.data) {
+                                var polys = item.data.polylines_world_mm || [];
+                                overlayCtx.save();
+                                overlayCtx.strokeStyle = '#38bdf8';
+                                overlayCtx.lineWidth = 2.5 * dpr;
+                                overlayCtx.shadowColor = 'rgba(56, 189, 248, 0.75)';
+                                overlayCtx.shadowBlur = 8 * dpr;
+                                polys.forEach(function(pl) {
+                                    if (pl.length < 2) return;
+                                    overlayCtx.beginPath();
+                                    var p0 = mmToOverlayPx(cam, pl[0][0], pl[0][1]);
+                                    overlayCtx.moveTo(p0[0], p0[1]);
+                                    for (var i = 1; i < pl.length; i++) {
+                                        var pi = mmToOverlayPx(cam, pl[i][0], pl[i][1]);
+                                        overlayCtx.lineTo(pi[0], pi[1]);
+                                    }
+                                    overlayCtx.stroke();
+                                });
+                                overlayCtx.restore();
+                            } else if (item.kind === 'jump' && item.data && item.data.segment_world_mm) {
+                                var seg = item.data.segment_world_mm;
+                                var j0 = mmToOverlayPx(cam, seg[0][0], seg[0][1]);
+                                var j1 = mmToOverlayPx(cam, seg[1][0], seg[1][1]);
+                                overlayCtx.save();
+                                overlayCtx.strokeStyle = '#f59e0b';
+                                overlayCtx.lineWidth = 3 * dpr;
+                                overlayCtx.setLineDash([6 * dpr, 4 * dpr]);
+                                overlayCtx.beginPath();
+                                overlayCtx.moveTo(j0[0], j0[1]);
+                                overlayCtx.lineTo(j1[0], j1[1]);
+                                overlayCtx.stroke();
+                                overlayCtx.restore();
+                            } else if (item.kind === 'region' && item.data && item.data.region && item.data.region.world_bounds_mm) {
+                                var wb = item.data.region.world_bounds_mm;
+                                var c0 = mmToOverlayPx(cam, wb.min_x, wb.min_y);
+                                var c1 = mmToOverlayPx(cam, wb.max_x, wb.max_y);
+                                overlayCtx.save();
+                                overlayCtx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+                                overlayCtx.strokeStyle = '#c084fc';
+                                overlayCtx.lineWidth = 2 * dpr;
+                                overlayCtx.setLineDash([6 * dpr, 4 * dpr]);
+                                overlayCtx.fillRect(c0[0], c0[1], c1[0] - c0[0], c1[1] - c0[1]);
+                                overlayCtx.strokeRect(c0[0], c0[1], c1[0] - c0[0], c1[1] - c0[1]);
+                                overlayCtx.restore();
+                            }
+                        });
+                    }
+
+                    if (dragBox) {
+                        var rect = overlay.getBoundingClientRect();
+                        var sx = overlay.width / Math.max(1, rect.width);
+                        var sy = overlay.height / Math.max(1, rect.height);
+                        var x = Math.min(dragBox.x0, dragBox.x1) * sx;
+                        var y = Math.min(dragBox.y0, dragBox.y1) * sy;
+                        var w = Math.abs(dragBox.x1 - dragBox.x0) * sx;
+                        var h = Math.abs(dragBox.y1 - dragBox.y0) * sy;
+                        overlayCtx.save();
+                        overlayCtx.fillStyle = 'rgba(168, 85, 247, 0.16)';
+                        overlayCtx.strokeStyle = '#c084fc';
+                        overlayCtx.lineWidth = 2 * sx;
+                        overlayCtx.setLineDash([6 * sx, 4 * sx]);
+                        overlayCtx.fillRect(x, y, w, h);
+                        overlayCtx.strokeRect(x, y, w, h);
+                        overlayCtx.restore();
+                    }
+                }
+            }
+            requestAnimationFrame(drawOverlayFrame);
+        }
+        requestAnimationFrame(drawOverlayFrame);
+
+        // ---------------------------------------------------------------------
+        // File Loading, Raster Tracing, & Image Attachments
+        // ---------------------------------------------------------------------
+        function traceImageToStitches(imgEl, opts) {
+            var M = window.Module;
+            if (!M || !M._eatstitch_trace_rgba || !imgEl) return { ok: false, error: 'Tracer not ready.' };
+            var maxDim = 512;
+            var w = imgEl.naturalWidth || imgEl.width;
+            var h = imgEl.naturalHeight || imgEl.height;
+            if (!w || !h) return { ok: false, error: 'Invalid image dimensions.' };
+            if (Math.max(w, h) > maxDim) {
+                var sc = maxDim / Math.max(w, h);
+                w = Math.max(4, Math.round(w * sc));
+                h = Math.max(4, Math.round(h * sc));
+            }
+            var off = document.createElement('canvas');
+            off.width = w;
+            off.height = h;
+            var ctx = off.getContext('2d');
+            ctx.drawImage(imgEl, 0, 0, w, h);
+            var imgData = ctx.getImageData(0, 0, w, h).data;
+            var ptr = M._malloc(imgData.length);
+            M.HEAPU8.set(imgData, ptr);
+            var raw = M.ccall('eatstitch_trace_rgba', 'string', ['number', 'number', 'number', 'string'],
+                [ptr, w, h, JSON.stringify(opts || {})]);
+            M._free(ptr);
+            var res = {};
+            try { res = JSON.parse(raw); } catch (e) { res = { ok: false, error: raw }; }
+            if (res.ok) {
+                document.getElementById('sim-slider').value = 1000;
+                document.getElementById('sim-pct').textContent = '100%';
+                refreshStats();
+            }
+            return res;
+        }
+
+        function attachImageFileToChat(file) {
+            if (!file) return;
+            var reader = new FileReader();
+            reader.onload = function() {
+                var dataUrl = reader.result;
+                var comma = dataUrl.indexOf(',');
+                var base64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+                var mime = file.type || 'image/png';
+                addContextItem({
+                    kind: 'image',
+                    label: file.name || 'image.png',
+                    previewUrl: dataUrl,
+                    data: { mimeType: mime, base64: base64, name: file.name || 'image.png' }
+                });
+            };
+            reader.readAsDataURL(file);
+        }
+
+        function loadFileObject(f, preferAttachChat) {
+            if (!f) return;
+            var lower = f.name.toLowerCase();
+            if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp')) {
+                if (preferAttachChat) {
+                    attachImageFileToChat(f);
+                    return;
+                }
+                // Even on canvas drop, attach to chat with one-click Trace so we don't clobber an open design accidentally
+                attachImageFileToChat(f);
+                appendNotice('Attached "' + f.name + '" to chat — prompt Gemini with it or click Trace on the chip.');
+                return;
+            }
+            var isSvg = lower.endsWith('.svg');
+            var M = window.Module;
+            if (!M) return;
+            f.arrayBuffer().then(function(buf) {
+                var bytes = new Uint8Array(buf);
+                var ptr = M._malloc(bytes.length);
+                M.HEAPU8.set(bytes, ptr);
+                var ok = isSvg
+                    ? M._eatstitch_load_svg_from_web(ptr, bytes.length)
+                    : M._eatstitch_load_pes_from_web(ptr, bytes.length);
+                M._free(ptr);
+                if (ok) {
+                    pendingContexts = pendingContexts.filter(function(c) { return c.kind === 'image'; });
+                    renderContextStrip();
+                    document.getElementById('sim-slider').value = 1000;
+                    document.getElementById('sim-pct').textContent = '100%';
+                    refreshStats();
+                }
+            });
+        }
+
+        document.getElementById('file-input').addEventListener('change', function(e) {
+            loadFileObject(e.target.files[0], false);
+            e.target.value = '';
+        });
+        document.getElementById('chat-image-input').addEventListener('change', function(e) {
+            for (var i = 0; i < e.target.files.length; i++) {
+                attachImageFileToChat(e.target.files[i]);
+            }
+            e.target.value = '';
+        });
+
+        // Global Drag & Drop
+        var dragDepth = 0;
+        var composerBox = document.getElementById('composer-box');
+        window.addEventListener('dragenter', function(e) {
+            e.preventDefault();
+            dragDepth++;
+            if (dropOverlay) dropOverlay.classList.add('visible');
+        });
+        window.addEventListener('dragover', function(e) {
+            e.preventDefault();
+            if (composerBox && chatSidebar && chatSidebar.contains(e.target)) {
+                composerBox.classList.add('drag-over');
+            } else if (composerBox) {
+                composerBox.classList.remove('drag-over');
+            }
+        });
+        window.addEventListener('dragleave', function(e) {
+            e.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (dragDepth === 0) {
+                if (dropOverlay) dropOverlay.classList.remove('visible');
+                if (composerBox) composerBox.classList.remove('drag-over');
+            }
+        });
+        window.addEventListener('drop', function(e) {
+            e.preventDefault();
+            dragDepth = 0;
+            if (dropOverlay) dropOverlay.classList.remove('visible');
+            if (composerBox) composerBox.classList.remove('drag-over');
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                var droppedInChat = chatSidebar && chatSidebar.contains(e.target);
+                for (var i = 0; i < e.dataTransfer.files.length; i++) {
+                    loadFileObject(e.dataTransfer.files[i], droppedInChat);
+                }
+            }
+        });
+
+        // ---------------------------------------------------------------------
+        // Topbar, Inspector, Playback, & Touch Pan/Zoom Controls
+        // ---------------------------------------------------------------------
+        document.getElementById('hoop-select').addEventListener('change', function(e) {
+            if (window.Module && window.Module._eatstitch_set_hoop_preset) {
+                window.Module._eatstitch_set_hoop_preset(parseInt(e.target.value, 10));
+                refreshStats();
+            }
+        });
+
+        document.getElementById('btn-inspector').addEventListener('click', function() {
+            if (!inspectorPanel) return;
+            var open = inspectorPanel.classList.toggle('open');
+            this.classList.toggle('active', open);
+            if (open) refreshElementsList();
+        });
+
+        document.getElementById('btn-chat').addEventListener('click', function() {
+            var isCollapsed = chatSidebar.classList.contains('collapsed');
+            setChatOpen(isCollapsed);
+            if (isCollapsed && !(localStorage.getItem(KEY_STORAGE) || '')) {
+                settingsEl.classList.add('open');
+            }
+        });
+        document.getElementById('btn-chat-close').addEventListener('click', function() {
+            setChatOpen(false);
+        });
+
+        document.getElementById('btn-undo').addEventListener('click', function() {
+            if (window.Module && window.Module._eatstitch_api_undo && window.Module._eatstitch_api_undo()) {
+                refreshStats();
+                appendNotice('Undid last edit.');
+            }
+        });
+        document.getElementById('btn-redo').addEventListener('click', function() {
+            if (window.Module && window.Module._eatstitch_api_redo && window.Module._eatstitch_api_redo()) {
+                refreshStats();
+                appendNotice('Redid edit.');
+            }
+        });
+
+        function applyFillParams() {
+            if (!window.Module || !window.Module._eatstitch_update_fill_params) return;
+            var sp = parseInt(document.getElementById('inp-spacing').value, 10) / 100.0;
+            var ang = parseFloat(document.getElementById('inp-angle').value);
+            var len = parseInt(document.getElementById('inp-len').value, 10) / 10.0;
+            var ul = document.getElementById('inp-underlay').checked ? 1 : 0;
+            document.getElementById('val-spacing').textContent = sp.toFixed(2) + ' mm';
+            document.getElementById('val-angle').textContent = Math.round(ang) + '°';
+            document.getElementById('val-len').textContent = len.toFixed(1) + ' mm';
+            window.Module._eatstitch_update_fill_params(sp, ang, len, ul);
+            refreshStats();
+        }
+        ['inp-spacing', 'inp-angle', 'inp-len', 'inp-underlay'].forEach(function(id) {
+            var el = document.getElementById(id);
+            if (el) el.addEventListener('change', applyFillParams);
+        });
+
+        document.getElementById('btn-play').addEventListener('click', function() {
+            playing = !playing;
+            this.textContent = playing ? '⏸' : '▶';
+            if (window.Module && window.Module._eatstitch_set_sim_playing) {
+                window.Module._eatstitch_set_sim_playing(playing ? 1 : 0);
+            }
+        });
+        document.getElementById('sim-slider').addEventListener('input', function(e) {
+            var v = parseInt(e.target.value, 10) / 1000.0;
+            playing = false;
+            document.getElementById('btn-play').textContent = '▶';
+            document.getElementById('sim-pct').textContent = Math.round(v * 100) + '%';
+            if (window.Module && window.Module._eatstitch_set_sim_playing) window.Module._eatstitch_set_sim_playing(0);
+            if (window.Module && window.Module._eatstitch_set_sim_progress) window.Module._eatstitch_set_sim_progress(v);
+        });
+
+        function triggerDownload(ptr, sz, filename, mime) {
+            if (!ptr || sz <= 0 || !window.Module) return;
+            var copy = new Uint8Array(window.Module.HEAPU8.subarray(ptr, ptr + sz));
+            var url = URL.createObjectURL(new Blob([copy], { type: mime }));
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            a.click();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+        }
+        document.getElementById('btn-export-pes').addEventListener('click', function() {
+            var M = window.Module;
+            if (!M || !M._eatstitch_export_pes_size) return;
+            var sz = M._eatstitch_export_pes_size();
+            triggerDownload(M._eatstitch_export_pes_data(), sz, 'eatstitch_design.pes', 'application/octet-stream');
+        });
+        document.getElementById('btn-save-svg').addEventListener('click', function() {
+            var M = window.Module;
+            if (!M || !M._eatstitch_export_svg_size) return;
+            var sz = M._eatstitch_export_svg_size();
+            triggerDownload(M._eatstitch_export_svg_data(), sz, 'eatstitch_design.svg', 'image/svg+xml');
+        });
+
+        // iPadOS Touch Pan & Pinch-Zoom on Canvas (when in Pan mode)
+        (function setupTouchGestures() {
+            var lastTouches = [];
+            canvas.addEventListener('touchstart', function(e) {
+                if (toolMode === 'select') return;
+                e.preventDefault();
+                lastTouches = Array.prototype.slice.call(e.touches);
+            }, { passive: false });
+            canvas.addEventListener('touchmove', function(e) {
+                if (toolMode === 'select' || !window.Module) return;
+                e.preventDefault();
+                var cur = Array.prototype.slice.call(e.touches);
+                var rect = canvas.getBoundingClientRect();
+                var sx = canvas.width / Math.max(1, rect.width);
+                var sy = canvas.height / Math.max(1, rect.height);
+                if (cur.length === 1 && lastTouches.length === 1) {
+                    var dx = (cur[0].clientX - lastTouches[0].clientX) * sx;
+                    var dy = (cur[0].clientY - lastTouches[0].clientY) * sy;
+                    if (window.Module._eatstitch_pan_touch) window.Module._eatstitch_pan_touch(dx, dy);
+                } else if (cur.length >= 2 && lastTouches.length >= 2) {
+                    var d0 = Math.hypot(lastTouches[1].clientX - lastTouches[0].clientX, lastTouches[1].clientY - lastTouches[0].clientY);
+                    var d1 = Math.hypot(cur[1].clientX - cur[0].clientX, cur[1].clientY - cur[0].clientY);
+                    if (d0 > 8 && d1 > 8) {
+                        var cx = ((cur[0].clientX + cur[1].clientX) * 0.5 - rect.left) * sx;
+                        var cy = ((cur[0].clientY + cur[1].clientY) * 0.5 - rect.top) * sy;
+                        if (window.Module._eatstitch_zoom_touch) window.Module._eatstitch_zoom_touch(d1 / d0, cx, cy);
+                    }
+                }
+                lastTouches = cur;
+            }, { passive: false });
+            canvas.addEventListener('touchend', function(e) {
+                lastTouches = Array.prototype.slice.call(e.touches);
+            }, { passive: false });
+        })();
+
+        // ---------------------------------------------------------------------
+        // 3. Gemini Embroidery Copilot (Antigravity-Style Chat)
+        // ---------------------------------------------------------------------
+        var KEY_STORAGE = 'eatstitch_gemini_api_key';
+        var MODEL_STORAGE = 'eatstitch_gemini_model';
+        var IMAGE_MODEL_STORAGE = 'eatstitch_gemini_image_model';
+        var MODELS_CACHE_STORAGE = 'eatstitch_gemini_models_cache';
+        var VISION_STORAGE = 'eatstitch_gemini_vision';
+
+        var DEFAULT_MODELS = [
+            'gemini-2.5-flash',
+            'gemini-2.5-pro',
+            'gemini-3-flash-preview',
+            'gemini-3-pro-preview'
+        ];
+
+        var SYSTEM_INSTRUCTION =
+            'You are Eatstitch Copilot, an expert machine embroidery digitizer for Brother sewing/embroidery machines. ' +
+            'You operate on the live Ink/Stitch-compatible vector SVG document via the provided function tools, AND you have a `generate_concept_art` tool powered by Nano Banana for flat-color embroidery illustration. ' +
+            'ROUTING RULE (CRITICAL): Whenever the user asks to draw, illustrate, design, create, or generate artwork, animals, characters, mascots, flowers, logos, emblems, patches, or visual scenes — OR asks to visually edit/refine a previous concept image — ALWAYS call `generate_concept_art`! NEVER try to assemble illustrations out of primitive `add_shape`/`add_path` polygons. ' +
+            'Use SVG stitch tools (`set_stitch_params`, `set_thread_color`, `delete_elements`, `transform_elements`, `fit_to_hoop`, `optimize_stitch_order`, `add_border`, `add_text`, `add_shape`) for editing existing stitches, adding simple borders/text, fixing jumps, or adjusting stitch density/underlay. ' +
+            'The user may attach specific selected stitch elements (by ID), highlighted canvas regions (with mm bounds and cropped previews), ' +
+            'jump stitches, or reference images — always honor those exact references! ' +
+            'Always call get_document_summary or diagnose_design first when unsure about existing element IDs or hoop dimensions. ' +
+            'Keep stitch physics safe: avoid dense fills under 0.18 mm row spacing, keep designs inside the active hoop, ' +
+            'and summarize changes concisely in millimeters and stitch counts.';
+
+        var settingsEl = document.getElementById('chat-settings');
+        var messagesEl = document.getElementById('chat-messages');
+        var inputEl = document.getElementById('chat-input');
+        var sendBtn = document.getElementById('btn-chat-send');
+        var keyDot = document.getElementById('chat-key-dot');
+        var keyInput = document.getElementById('inp-gemini-key');
+        var modelSel = document.getElementById('sel-gemini-model');
+        var msgModelSel = document.getElementById('sel-msg-model');
+        var customModelInput = document.getElementById('inp-gemini-model-custom');
+        var imageModelSel = document.getElementById('sel-gemini-image-model');
+        var visionChk = document.getElementById('chk-gemini-vision');
+        var visionPillBtn = document.getElementById('btn-toggle-vision');
+        var addMenu = document.getElementById('add-context-menu');
+
+        var chatHistory = [];
+        var turnRecords = [];
+        var lastConceptImage = null;
+        var busy = false;
+        var visionEnabled = false;
+
+        function populateModelSelects(models, activeModel) {
+            var list = Array.isArray(models) && models.length > 0 ? models.slice() : DEFAULT_MODELS.slice();
+            if (activeModel && list.indexOf(activeModel) === -1 && activeModel !== '__custom__') {
+                list.unshift(activeModel);
+            }
+            // Settings default model select
+            modelSel.innerHTML = '';
+            list.forEach(function(m) {
+                var o = document.createElement('option');
+                o.value = m;
+                o.textContent = m;
+                modelSel.appendChild(o);
+            });
+            var customOpt = document.createElement('option');
+            customOpt.value = '__custom__';
+            customOpt.textContent = 'Custom model ID...';
+            modelSel.appendChild(customOpt);
+            modelSel.value = activeModel || list[0];
+            customModelInput.style.display = 'none';
+
+            // Per-message composer model pill
+            msgModelSel.innerHTML = '';
+            list.forEach(function(m) {
+                var o = document.createElement('option');
+                o.value = m;
+                o.textContent = m;
+                msgModelSel.appendChild(o);
+            });
+            msgModelSel.value = activeModel || list[0];
+        }
+
+        function getDefaultModel() {
+            if (modelSel.value === '__custom__') {
+                return customModelInput.value.trim() || 'gemini-2.5-flash';
+            }
+            return modelSel.value || 'gemini-2.5-flash';
+        }
+
+        function getActiveMessageModel() {
+            return msgModelSel.value || getDefaultModel();
+        }
+
+        function syncVisionUI(val) {
+            visionEnabled = !!val;
+            if (visionChk) visionChk.checked = visionEnabled;
+            if (visionPillBtn) visionPillBtn.classList.toggle('active', visionEnabled);
+        }
+
+        function loadPrefs() {
+            var k = localStorage.getItem(KEY_STORAGE) || '';
+            var m = localStorage.getItem(MODEL_STORAGE) || 'gemini-2.5-flash';
+            var im = localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
+            var v = localStorage.getItem(VISION_STORAGE) === '1';
+            var cachedModels = null;
+            try { cachedModels = JSON.parse(localStorage.getItem(MODELS_CACHE_STORAGE) || 'null'); } catch (_) {}
+            keyInput.value = k;
+            populateModelSelects(cachedModels, m);
+            imageModelSel.value = im;
+            syncVisionUI(v);
+            keyDot.classList.toggle('ready', k.length > 0);
+            return { key: k, model: m, imageModel: im, vision: v };
+        }
+        loadPrefs();
+
+        modelSel.addEventListener('change', function() {
+            customModelInput.style.display = (modelSel.value === '__custom__') ? 'block' : 'none';
+            if (modelSel.value !== '__custom__') {
+                msgModelSel.value = modelSel.value;
+            }
+        });
+
+        visionPillBtn.addEventListener('click', function() {
+            syncVisionUI(!visionEnabled);
+            localStorage.setItem(VISION_STORAGE, visionEnabled ? '1' : '0');
+        });
+
+        // Auto-grow composer textarea
+        inputEl.addEventListener('input', function() {
+            this.style.height = 'auto';
+            this.style.height = Math.min(132, Math.max(36, this.scrollHeight)) + 'px';
+        });
+
+        // Paste image directly into composer
+        inputEl.addEventListener('paste', function(e) {
+            var items = e.clipboardData && e.clipboardData.items;
+            if (!items) return;
+            for (var i = 0; i < items.length; i++) {
+                if (items[i].type && items[i].type.indexOf('image/') === 0) {
+                    var file = items[i].getAsFile();
+                    if (file) {
+                        e.preventDefault();
+                        attachImageFileToChat(file);
+                    }
+                }
+            }
+        });
+
+        // "+" Add Context Menu
+        document.getElementById('btn-add-context').addEventListener('click', function(e) {
+            e.stopPropagation();
+            addMenu.classList.toggle('open');
+        });
+        document.addEventListener('click', function(e) {
+            if (addMenu && !addMenu.contains(e.target) && e.target.id !== 'btn-add-context') {
+                addMenu.classList.remove('open');
+            }
+        });
+        document.getElementById('menu-attach-image').addEventListener('click', function() {
+            addMenu.classList.remove('open');
+            document.getElementById('chat-image-input').click();
+        });
+        document.getElementById('menu-select-stitch').addEventListener('click', function() {
+            addMenu.classList.remove('open');
+            setToolMode('select');
+        });
+        document.getElementById('menu-attach-snapshot').addEventListener('click', function() {
+            addMenu.classList.remove('open');
+            var b64 = captureCanvasBase64();
+            if (!b64) return;
+            addContextItem({
+                kind: 'image',
+                label: 'Canvas Snapshot',
+                previewUrl: 'data:image/jpeg;base64,' + b64,
+                data: { mimeType: 'image/jpeg', base64: b64, name: 'canvas_snapshot.jpg' }
+            });
+        });
+
+        // Message UI Helpers
+        function appendNotice(text) {
+            var div = document.createElement('div');
+            div.className = 'chat-notice';
+            div.textContent = text;
+            messagesEl.appendChild(div);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+            return div;
+        }
+
+        function appendError(text) {
+            var div = document.createElement('div');
+            div.className = 'chat-msg error';
+            div.textContent = text;
+            messagesEl.appendChild(div);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+            return div;
+        }
+
+        function copyTextWithFeedback(text, btn) {
+            if (!navigator.clipboard) return;
+            navigator.clipboard.writeText(text || '').then(function() {
+                var orig = btn.textContent;
+                btn.textContent = 'Copied ✓';
+                setTimeout(function() { btn.textContent = orig; }, 1200);
+            });
+        }
+
+        function appendUserTurn(text, attachments) {
+            var turn = document.createElement('div');
+            turn.className = 'chat-turn user';
+
+            var bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+
+            if (attachments && attachments.length > 0) {
+                var attWrap = document.createElement('div');
+                attWrap.className = 'msg-attachments';
+                attachments.forEach(function(att) {
+                    var chip = document.createElement('span');
+                    chip.className = 'msg-att-chip';
+                    if (att.previewUrl) {
+                        var im = document.createElement('img');
+                        im.src = att.previewUrl;
+                        chip.appendChild(im);
+                    }
+                    var sp = document.createElement('span');
+                    sp.textContent = att.label;
+                    chip.appendChild(sp);
+                    attWrap.appendChild(chip);
+                });
+                bubble.appendChild(attWrap);
+            }
+
+            var txt = document.createElement('div');
+            txt.textContent = text;
+            bubble.appendChild(txt);
+            turn.appendChild(bubble);
+
+            var actions = document.createElement('div');
+            actions.className = 'msg-actions';
+            var btnCopy = document.createElement('button');
+            btnCopy.textContent = 'Copy';
+            btnCopy.addEventListener('click', function() { copyTextWithFeedback(text, btnCopy); });
+            var btnEdit = document.createElement('button');
+            btnEdit.textContent = 'Reuse';
+            btnEdit.title = 'Load this prompt back into the input box';
+            btnEdit.addEventListener('click', function() {
+                inputEl.value = text;
+                inputEl.focus();
+                inputEl.dispatchEvent(new Event('input'));
+            });
+            actions.appendChild(btnCopy);
+            actions.appendChild(btnEdit);
+            turn.appendChild(actions);
+
+            messagesEl.appendChild(turn);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+            return turn;
+        }
+
+        function createAssistantTurn(modelName) {
+            var turn = document.createElement('div');
+            turn.className = 'chat-turn assistant';
+
+            var traceEl = document.createElement('div');
+            traceEl.className = 'tool-trace';
+            traceEl.style.display = 'none';
+            var traceHeader = document.createElement('div');
+            traceHeader.className = 'tool-trace-header';
+            var traceList = document.createElement('div');
+            traceList.className = 'tool-trace-list';
+            traceHeader.addEventListener('click', function() {
+                traceEl.classList.toggle('expanded');
+            });
+            traceEl.appendChild(traceHeader);
+            traceEl.appendChild(traceList);
+            turn.appendChild(traceEl);
+
+            var bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+            bubble.textContent = 'Thinking...';
+            turn.appendChild(bubble);
+
+            var actions = document.createElement('div');
+            actions.className = 'msg-actions';
+            var btnCopy = document.createElement('button');
+            btnCopy.textContent = 'Copy';
+            btnCopy.addEventListener('click', function() { copyTextWithFeedback(bubble.textContent, btnCopy); });
+            actions.appendChild(btnCopy);
+
+            var modelTag = document.createElement('span');
+            modelTag.className = 'msg-model-tag';
+            modelTag.textContent = modelName || '';
+            actions.appendChild(modelTag);
+            turn.appendChild(actions);
+
+            messagesEl.appendChild(turn);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+
+            var toolCount = 0;
+            return {
+                turnEl: turn,
+                bubbleEl: bubble,
+                actionsEl: actions,
+                addToolLog: function(line) {
+                    toolCount++;
+                    traceEl.style.display = 'block';
+                    traceHeader.textContent = '⚙ ' + toolCount + (toolCount === 1 ? ' tool call' : ' tool calls') + ' ▸';
+                    var row = document.createElement('div');
+                    row.textContent = line;
+                    traceList.appendChild(row);
+                    messagesEl.scrollTop = messagesEl.scrollHeight;
+                },
+                attachRollback: function(opts) {
+                    var btnRb = document.createElement('button');
+                    btnRb.className = 'btn-rollback';
+                    btnRb.textContent = '↺ Rollback';
+                    btnRb.title = 'Revert design and chat back to before this turn';
+                    btnRb.addEventListener('click', function() {
+                        if (opts.mutatedDesign && window.Module && window.Module._eatstitch_api_rollback_to_depth) {
+                            window.Module._eatstitch_api_rollback_to_depth(opts.beforeDepth);
+                            refreshStats();
+                        }
+                        if ('prevConceptImage' in opts) {
+                            lastConceptImage = opts.prevConceptImage;
+                        }
+                        // Remove this user turn, assistant turn, and ALL subsequent messages/cards from DOM
+                        var startNode = (opts.userTurnEl && opts.userTurnEl.parentNode === messagesEl)
+                            ? opts.userTurnEl
+                            : turn;
+                        while (startNode) {
+                            var next = startNode.nextSibling;
+                            startNode.remove();
+                            startNode = next;
+                        }
+                        if (typeof opts.historyLenBefore === 'number' && opts.historyLenBefore < chatHistory.length) {
+                            chatHistory = chatHistory.slice(0, opts.historyLenBefore);
+                        }
+                        if (opts.promptText && !inputEl.value.trim()) {
+                            inputEl.value = opts.promptText;
+                            inputEl.dispatchEvent(new Event('input'));
+                            inputEl.focus();
+                        }
+                    });
+                    actions.insertBefore(btnRb, actions.firstChild);
+                }
+            };
+        }
+
+        // Settings & Header Buttons
+        document.getElementById('btn-chat-settings').addEventListener('click', function() {
+            settingsEl.classList.toggle('open');
+        });
+        document.getElementById('btn-chat-clear').addEventListener('click', function() {
+            chatHistory = [];
+            turnRecords = [];
+            lastConceptImage = null;
+            messagesEl.innerHTML = '';
+            appendNotice('New conversation started.');
+        });
+        document.getElementById('btn-save-key').addEventListener('click', function() {
+            var k = keyInput.value.trim();
+            var m = getDefaultModel();
+            var im = imageModelSel.value || 'gemini-2.5-flash-image';
+            localStorage.setItem(KEY_STORAGE, k);
+            localStorage.setItem(MODEL_STORAGE, m);
+            localStorage.setItem(IMAGE_MODEL_STORAGE, im);
+            localStorage.setItem(VISION_STORAGE, visionChk.checked ? '1' : '0');
+            syncVisionUI(visionChk.checked);
+            populateModelSelects(JSON.parse(localStorage.getItem(MODELS_CACHE_STORAGE) || 'null'), m);
+            keyDot.classList.toggle('ready', k.length > 0);
+            if (k) {
+                settingsEl.classList.remove('open');
+                appendNotice('Saved key · Default model: ' + m);
+            }
+        });
+        document.getElementById('btn-clear-key').addEventListener('click', function() {
+            localStorage.removeItem(KEY_STORAGE);
+            keyInput.value = '';
+            keyDot.classList.remove('ready');
+            appendNotice('Saved API key cleared.');
+        });
+        document.getElementById('btn-refresh-models').addEventListener('click', async function() {
+            var k = keyInput.value.trim() || (localStorage.getItem(KEY_STORAGE) || '');
+            if (!k) {
+                appendError('Enter your Gemini API key first to fetch available models.');
+                return;
+            }
+            var btn = this;
+            btn.disabled = true;
+            try {
+                var r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(k));
+                var d = await r.json();
+                if (!r.ok) throw new Error((d && d.error && d.error.message) || ('HTTP ' + r.status));
+                var names = (d.models || [])
+                    .filter(function(m) {
+                        return m.name && m.name.indexOf('gemini') !== -1 &&
+                            Array.isArray(m.supportedGenerationMethods) &&
+                            m.supportedGenerationMethods.indexOf('generateContent') !== -1;
+                    })
+                    .map(function(m) { return m.name.replace(/^models\//, ''); })
+                    .sort()
+                    .reverse();
+                if (names.length > 0) {
+                    localStorage.setItem(MODELS_CACHE_STORAGE, JSON.stringify(names));
+                    populateModelSelects(names, getDefaultModel());
+                    appendNotice('Loaded ' + names.length + ' Gemini models.');
+                }
+            } catch (err) {
+                appendError('Failed to list models: ' + (err && err.message ? err.message : String(err)));
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        document.querySelectorAll('.chat-chip').forEach(function(chip) {
+            chip.addEventListener('click', function() {
+                inputEl.value = chip.getAttribute('data-prompt');
+                sendCurrentPrompt(false);
+            });
+        });
+
+        function getFunctionDeclarations() {
+            var M = window.Module;
+            var decls = [];
+            if (M && M._eatstitch_api_declarations_json && M.UTF8ToString) {
+                try {
+                    decls = JSON.parse(M.UTF8ToString(M._eatstitch_api_declarations_json()));
+                } catch (_) {
+                    decls = [];
+                }
+            }
+            decls.push({
+                name: 'generate_concept_art',
+                description:
+                    'Generate or visually refine flat-color 2D embroidery concept artwork using the Nano Banana image model, ' +
+                    'and show it to the user with Trace to Stitches & Trace + AI Digitize buttons. ' +
+                    'ALWAYS use this instead of add_shape/add_path whenever the user asks to draw, illustrate, create, or design ' +
+                    'artwork, animals, characters, mascots, flowers, logos, emblems, or patches, or to visually edit the previous concept image.',
+                parameters: {
+                    type: 'OBJECT',
+                    properties: {
+                        prompt: {
+                            type: 'STRING',
+                            description: 'Detailed visual description of the flat-color embroidery artwork to generate, or the visual edit to apply.'
+                        },
+                        refine_previous: {
+                            type: 'BOOLEAN',
+                            description: 'True when editing/refining the active previous concept image; false to generate a brand-new concept from scratch.'
+                        }
+                    },
+                    required: ['prompt']
+                }
+            });
+            return decls;
+        }
+
+        function captureCanvasBase64() {
+            try {
+                var dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+                var idx = dataUrl.indexOf(',');
+                return idx >= 0 ? dataUrl.slice(idx + 1) : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        // Concept Art Card (Nano Banana)
+        function appendConceptCard(mimeType, base64, promptLabel) {
+            var card = document.createElement('div');
+            card.className = 'concept-card';
+
+            var img = document.createElement('img');
+            img.src = 'data:' + mimeType + ';base64,' + base64;
+            img.alt = promptLabel || 'Embroidery concept';
+            card.appendChild(img);
+
+            var actions = document.createElement('div');
+            actions.className = 'concept-actions';
+
+            var colorSel = document.createElement('select');
+            [3, 4, 5, 6, 7].forEach(function(n) {
+                var o = document.createElement('option');
+                o.value = String(n);
+                o.textContent = n + ' colors';
+                if (n === 5) o.selected = true;
+                colorSel.appendChild(o);
+            });
+            actions.appendChild(colorSel);
+
+            var btnTrace = document.createElement('button');
+            btnTrace.textContent = 'Trace to Stitches';
+            btnTrace.addEventListener('click', function() {
+                var res = traceImageToStitches(img, {
+                    max_colors: parseInt(colorSel.value, 10) || 5,
+                    doc_name: 'Nano Banana Concept'
+                });
+                if (res.ok) {
+                    appendNotice('Traced ' + (res.created_ids ? res.created_ids.length : 0) +
+                        ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches.');
+                } else {
+                    appendError('Trace failed: ' + (res.error || 'Unknown error'));
+                }
+            });
+            actions.appendChild(btnTrace);
+
+            var btnDigitize = document.createElement('button');
+            btnDigitize.className = 'btn-accent';
+            btnDigitize.textContent = 'Trace + AI Digitize';
+            btnDigitize.addEventListener('click', function() {
+                var res = traceImageToStitches(img, {
+                    max_colors: parseInt(colorSel.value, 10) || 5,
+                    doc_name: 'Nano Banana Concept'
+                });
+                if (!res.ok) {
+                    appendError('Trace failed: ' + (res.error || 'Unknown error'));
+                    return;
+                }
+                appendNotice('Traced ' + (res.created_ids ? res.created_ids.length : 0) + ' layers — running AI digitizing pass...');
+                var thinNote = (res.thin_outline_ids && res.thin_outline_ids.length > 0)
+                    ? (' Candidate thin outline layers: ' + JSON.stringify(res.thin_outline_ids) + '.')
+                    : '';
+                inputEl.value =
+                    'I just auto-traced this concept image into embroidery layers (' + JSON.stringify(res.layers || []) + ').' +
+                    thinNote +
+                    ' Please inspect the design (diagnose_design), optimize stitch order to reduce jump stitches, ' +
+                    'convert any obvious thin outline layers to bean/running stitch if appropriate, ensure it fits the active hoop, ' +
+                    'and summarize the digitized result.';
+                sendCurrentPrompt(true);
+            });
+            actions.appendChild(btnDigitize);
+
+            var btnNew = document.createElement('button');
+            btnNew.textContent = 'New Concept';
+            btnNew.addEventListener('click', function() {
+                lastConceptImage = null;
+                appendNotice('Concept reference cleared.');
+            });
+            actions.appendChild(btnNew);
+
+            card.appendChild(actions);
+            messagesEl.appendChild(card);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+
+        async function runConceptArtTool(artPrompt, refinePrevious, attachedImages, key) {
+            var imageModel = imageModelSel.value || localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
+            var parts = [];
+            if (attachedImages && attachedImages.length > 0) {
+                attachedImages.forEach(function(att) {
+                    parts.push({ inlineData: { mimeType: att.data.mimeType, data: att.data.base64 } });
+                });
+                parts.push({
+                    text: 'Create flat-color embroidery concept artwork based on the attached image(s): ' + artPrompt +
+                        '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), ' +
+                        'bold simple shapes, NO gradients, NO shading, NO drop shadows, NO 3D thread texture.'
+                });
+            } else if (refinePrevious && lastConceptImage) {
+                parts.push({ inlineData: { mimeType: lastConceptImage.mimeType, data: lastConceptImage.base64 } });
+                parts.push({
+                    text: 'Edit this flat-color embroidery concept artwork: ' + artPrompt +
+                        '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), ' +
+                        'bold simple shapes, NO gradients, NO shading, NO drop shadows, NO 3D thread texture.'
+                });
+            } else {
+                parts.push({
+                    text: 'Flat 2D vector enamel-pin / screenprint emblem artwork of: ' + artPrompt +
+                        '. STRICT REQUIREMENTS for clean embroidery tracing: use at most 5 solid flat colors with sharp crisp edges; ' +
+                        'pure solid white background (#FFFFFF) with generous margin around the centered subject; ' +
+                        'bold simple shapes (no tiny speckles or thin hairlines); ' +
+                        'NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless requested.'
+                });
+            }
+
+            var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+                encodeURIComponent(imageModel) + ':generateContent?key=' + encodeURIComponent(key);
+
+            var resp = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ role: 'user', parts: parts }],
+                    generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
+                })
+            });
+            var data = await resp.json();
+            if (!resp.ok) {
+                return { ok: false, error: (data && data.error && data.error.message) || ('HTTP ' + resp.status) };
+            }
+
+            var cand = data.candidates && data.candidates[0];
+            var outParts = (cand && cand.content && cand.content.parts) || [];
+            var imgData = null;
+            for (var i = 0; i < outParts.length; i++) {
+                if (outParts[i].inlineData && outParts[i].inlineData.data) {
+                    imgData = {
+                        mimeType: outParts[i].inlineData.mimeType || 'image/png',
+                        base64: outParts[i].inlineData.data
+                    };
+                }
+            }
+            if (!imgData) {
+                return { ok: false, error: 'Image model did not return an image. Check Nano Banana Art Model in ⚙ Settings.' };
+            }
+
+            lastConceptImage = imgData;
+            appendConceptCard(imgData.mimeType, imgData.base64, artPrompt);
+            return {
+                ok: true,
+                model: imageModel,
+                message: 'Flat-color concept artwork generated and displayed to the user with Trace to Stitches and Trace + AI Digitize buttons.'
+            };
+        }
+
+        async function sendCurrentPrompt(forceVision) {
+            if (busy) return;
+            var text = inputEl.value.trim();
+            if (!text && pendingContexts.length === 0) return;
+
+            var key = localStorage.getItem(KEY_STORAGE) || keyInput.value.trim();
+            if (!key) {
+                settingsEl.classList.add('open');
+                appendError('Enter and save your Gemini API key in ⚙ Settings to start chatting.');
+                return;
+            }
+
+            var activeModel = getActiveMessageModel();
+            var attachedNow = pendingContexts.slice();
+            var attachedImages = attachedNow.filter(function(c) { return c.kind === 'image'; });
+            var displayPrompt = text || 'Please inspect the attached context.';
+            var prevConceptSnapshot = lastConceptImage;
+
+            inputEl.value = '';
+            inputEl.style.height = '36px';
+            pendingContexts = [];
+            renderContextStrip();
+            refreshElementsList();
+
+            var userTurnEl = appendUserTurn(displayPrompt, attachedNow);
+            var assistantUI = createAssistantTurn(activeModel);
+            turnRecords.push(userTurnEl, assistantUI.turnEl);
+
+            busy = true;
+            sendBtn.disabled = true;
+
+            // Build structured context preamble + multimodal image parts from attached chips
+            var contextLines = [];
+            var imageParts = [];
+            if (lastConceptImage) {
+                contextLines.push('- Active concept artwork exists in chat (set refine_previous=true in generate_concept_art if the user wants to visually edit it).');
+            }
+            attachedNow.forEach(function(item) {
+                if (item.kind === 'element' && item.data) {
+                    contextLines.push(
+                        '- Selected SVG Element: id="' + item.data.id + '", kind=' + item.data.kind +
+                        ', color=' + item.data.color +
+                        ', svg_bounds_mm=' + JSON.stringify(item.data.svg_bounds_mm || {})
+                    );
+                } else if (item.kind === 'jump' && item.data) {
+                    contextLines.push(
+                        '- Selected Jump Stitch: block_index=' + item.data.block_index +
+                        ', stitch_index=' + item.data.stitch_index +
+                        ', length_mm=' + item.data.length_mm.toFixed(1)
+                    );
+                } else if (item.kind === 'region' && item.data && item.data.region) {
+                    var reg = item.data.region;
+                    var ids = (reg.elements || []).map(function(e) { return e.id; });
+                    contextLines.push(
+                        '- Highlighted Canvas Region (highlighted in violet in attached cropped image): ' +
+                        'svg_bounds_mm=' + JSON.stringify(reg.svg_bounds_mm || reg.world_bounds_mm) +
+                        ', intersecting_element_ids=' + JSON.stringify(ids) +
+                        ', jump_count_in_region=' + (reg.jump_count || 0)
+                    );
+                    if (item.data.snapshot && item.data.snapshot.base64) {
+                        imageParts.push({
+                            inlineData: {
+                                mimeType: item.data.snapshot.mimeType,
+                                data: item.data.snapshot.base64
+                            }
+                        });
+                    }
+                } else if (item.kind === 'image' && item.data && item.data.base64) {
+                    contextLines.push('- Attached Reference Image: "' + item.data.name + '"');
+                    imageParts.push({
+                        inlineData: {
+                            mimeType: item.data.mimeType,
+                            data: item.data.base64
+                        }
+                    });
+                }
+            });
+
+            var fullPromptText = displayPrompt;
+            if (contextLines.length > 0) {
+                fullPromptText = '[USER ATTACHED CONTEXT]\n' + contextLines.join('\n') + '\n\n[USER REQUEST]\n' + displayPrompt;
+            }
+
+            var userParts = [{ text: fullPromptText }].concat(imageParts);
+            if (visionEnabled || forceVision === true) {
+                var b64 = captureCanvasBase64();
+                if (b64) {
+                    userParts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+                }
+            }
+
+            var historyLenBefore = chatHistory.length;
+            chatHistory.push({ role: 'user', parts: userParts });
+            if (chatHistory.length > 24) chatHistory = chatHistory.slice(-24);
+
+            var M = window.Module;
+            var beforeDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : 0;
+            if (M && M._eatstitch_api_begin_transaction) M._eatstitch_api_begin_transaction();
+
+            var decls = getFunctionDeclarations();
+            var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+                encodeURIComponent(activeModel) + ':generateContent?key=' + encodeURIComponent(key);
+
+            var generatedArtThisTurn = false;
+            try {
+                var finalReply = '';
+                for (var round = 0; round < 6; round++) {
+                    var resp = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: chatHistory,
+                            systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+                            tools: [{ functionDeclarations: decls }],
+                            generationConfig: { temperature: 0.25 }
+                        })
+                    });
+                    var data = await resp.json();
+                    if (!resp.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+
+                    var cand = data.candidates && data.candidates[0];
+                    var content = cand && cand.content;
+                    var parts = (content && content.parts) || [];
+                    if (content) chatHistory.push(content);
+
+                    var fnResponses = [];
+                    var textChunks = [];
+                    for (var i = 0; i < parts.length; i++) {
+                        if (parts[i].text) textChunks.push(parts[i].text);
+                        if (parts[i].functionCall) {
+                            var fc = parts[i].functionCall;
+                            var parsedRes = {};
+                            if (fc.name === 'generate_concept_art') {
+                                assistantUI.bubbleEl.textContent = 'Generating flat-color embroidery concept...';
+                                var artArgs = fc.args || {};
+                                parsedRes = await runConceptArtTool(
+                                    artArgs.prompt || displayPrompt,
+                                    !!artArgs.refine_previous,
+                                    attachedImages,
+                                    key
+                                );
+                                if (parsedRes.ok) generatedArtThisTurn = true;
+                                assistantUI.addToolLog('generate_concept_art' + (parsedRes.ok ? ' ✓' : ' ✗'));
+                            } else {
+                                var rawRes = M.ccall('eatstitch_api_call', 'string', ['string', 'string'],
+                                    [fc.name, JSON.stringify(fc.args || {})]);
+                                try { parsedRes = JSON.parse(rawRes); } catch (_) { parsedRes = { raw: rawRes }; }
+                                var stInfo = parsedRes.stats ? (' · ' + parsedRes.stats.stitch_count + ' stitches') : '';
+                                assistantUI.addToolLog(fc.name + (parsedRes.ok ? ' ✓' : ' ✗') + stInfo);
+                            }
+                            fnResponses.push({
+                                functionResponse: { name: fc.name, response: parsedRes }
+                            });
+                        }
+                    }
+
+                    if (fnResponses.length === 0) {
+                        finalReply = textChunks.join('\n') || 'Done.';
+                        break;
+                    }
+                    chatHistory.push({ role: 'user', parts: fnResponses });
+                }
+
+                if (M && M._eatstitch_api_commit_transaction) M._eatstitch_api_commit_transaction();
+                var afterDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : beforeDepth;
+                var mutatedDesign = afterDepth > beforeDepth;
+                assistantUI.attachRollback({
+                    userTurnEl: userTurnEl,
+                    beforeDepth: beforeDepth,
+                    mutatedDesign: mutatedDesign,
+                    prevConceptImage: prevConceptSnapshot,
+                    historyLenBefore: historyLenBefore,
+                    promptText: text
+                });
+                assistantUI.bubbleEl.textContent = finalReply || (generatedArtThisTurn ? 'Generated concept artwork above — tap Trace + AI Digitize or tell me what to refine.' : 'Completed embroidery updates.');
+                refreshStats();
+            } catch (err) {
+                if (M && M._eatstitch_api_rollback_transaction) M._eatstitch_api_rollback_transaction();
+                assistantUI.turnEl.remove();
+                appendError('Gemini error: ' + (err && err.message ? err.message : String(err)));
+                refreshStats();
+            } finally {
+                busy = false;
+                sendBtn.disabled = false;
+                messagesEl.scrollTop = messagesEl.scrollHeight;
+            }
+        }
+
+        sendBtn.addEventListener('click', function() { sendCurrentPrompt(false); });
+
+        // Start with chat sidebar open on wide screens, collapsed on small phones
+        setChatOpen(window.innerWidth > 780);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initEatstitchUI);
+    } else {
+        initEatstitchUI();
+    }
+})();

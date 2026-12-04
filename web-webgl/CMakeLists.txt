@@ -55,7 +55,7 @@ target_link_libraries(eatstitch_webgl PRIVATE eatstitch_core)
 set_target_properties(eatstitch_webgl PROPERTIES
     OUTPUT_NAME "eatstitch"
     SUFFIX ".html"
-    LINK_FLAGS "-O3 -flto -fwasm-exceptions -sUSE_WEBGL2=1 -sFULL_ES3=1 -sUSE_GLFW=3 -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152 -sINITIAL_MEMORY=33554432 -sEXPORTED_FUNCTIONS=['_main','_malloc','_free','_eatstitch_load_pes_from_web','_eatstitch_load_svg_from_web','_eatstitch_update_fill_params','_eatstitch_on_web_resize','_eatstitch_pan_touch','_eatstitch_zoom_touch','_eatstitch_set_sim_progress','_eatstitch_set_sim_playing','_eatstitch_set_show_jumps','_eatstitch_get_jump_count','_eatstitch_set_hoop_preset','_eatstitch_get_hoop_preset','_eatstitch_reset_camera','_eatstitch_get_stitch_count','_eatstitch_get_color_count','_eatstitch_get_width_mm','_eatstitch_get_height_mm','_eatstitch_is_out_of_hoop','_eatstitch_has_svg','_eatstitch_export_pes_size','_eatstitch_export_pes_data','_eatstitch_export_svg_size','_eatstitch_export_svg_data','_eatstitch_api_call','_eatstitch_api_declarations_json','_eatstitch_api_begin_transaction','_eatstitch_api_commit_transaction','_eatstitch_api_rollback_transaction','_eatstitch_api_undo','_eatstitch_api_redo','_eatstitch_api_can_undo','_eatstitch_api_can_redo','_eatstitch_trace_rgba'] -sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','HEAPU8','UTF8ToString'] --shell-file \"${CMAKE_CURRENT_SOURCE_DIR}/index.html\""
+    LINK_FLAGS "-O3 -flto -fwasm-exceptions -sUSE_WEBGL2=1 -sFULL_ES3=1 -sUSE_GLFW=3 -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152 -sINITIAL_MEMORY=33554432 -sEXPORTED_FUNCTIONS=['_main','_malloc','_free','_eatstitch_load_pes_from_web','_eatstitch_load_svg_from_web','_eatstitch_update_fill_params','_eatstitch_on_web_resize','_eatstitch_pan_touch','_eatstitch_zoom_touch','_eatstitch_set_sim_progress','_eatstitch_set_sim_playing','_eatstitch_set_show_jumps','_eatstitch_get_jump_count','_eatstitch_set_hoop_preset','_eatstitch_get_hoop_preset','_eatstitch_reset_camera','_eatstitch_get_stitch_count','_eatstitch_get_color_count','_eatstitch_get_width_mm','_eatstitch_get_height_mm','_eatstitch_is_out_of_hoop','_eatstitch_has_svg','_eatstitch_export_pes_size','_eatstitch_export_pes_data','_eatstitch_export_svg_size','_eatstitch_export_svg_data','_eatstitch_api_call','_eatstitch_api_declarations_json','_eatstitch_api_begin_transaction','_eatstitch_api_commit_transaction','_eatstitch_api_rollback_transaction','_eatstitch_api_undo','_eatstitch_api_redo','_eatstitch_api_can_undo','_eatstitch_api_can_redo','_eatstitch_api_undo_depth','_eatstitch_api_rollback_to_depth','_eatstitch_trace_rgba','_eatstitch_get_camera_json','_eatstitch_get_elements_json','_eatstitch_pick_at_pixel','_eatstitch_query_region_pixels'] -sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','HEAPU8','UTF8ToString'] --shell-file \"${CMAKE_CURRENT_SOURCE_DIR}/index.html\""
     LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/index.html"
 )
 
@@ -63,5 +63,11 @@ add_custom_command(TARGET eatstitch_webgl POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_BINARY_DIR}/eatstitch.html"
         "${CMAKE_BINARY_DIR}/index.html"
-    COMMENT "Copying eatstitch.html to WebGL2 index.html"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EATSTITCH_ROOT}/web/eatstitch_ui.css"
+        "${CMAKE_BINARY_DIR}/eatstitch_ui.css"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EATSTITCH_ROOT}/web/eatstitch_ui.js"
+        "${CMAKE_BINARY_DIR}/eatstitch_ui.js"
+    COMMENT "Copying eatstitch.html and shared UI assets to WebGL2 build"
 )
