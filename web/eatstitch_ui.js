@@ -1547,9 +1547,47 @@
                 }
             }
 
+            // Keep chatHistory strictly valid for Gemini's turn-ordering rules:
+            // - Must start on a normal user prompt turn (never a model turn or functionResponse turn).
+            // - Must end on a completed model text turn before appending a new user turn.
+            function isNormalUserTurn(entry) {
+                if (!entry || entry.role !== 'user' || !Array.isArray(entry.parts)) return false;
+                return !entry.parts.some(function(p) { return p && p.functionResponse; });
+            }
+            function isModelFunctionCallTurn(entry) {
+                if (!entry || entry.role !== 'model' || !Array.isArray(entry.parts)) return false;
+                return entry.parts.some(function(p) { return p && p.functionCall; });
+            }
+            function sanitizeChatHistory() {
+                // Drop any trailing incomplete exchange (e.g. orphaned user turn or unanswered functionCall)
+                while (chatHistory.length > 0) {
+                    var last = chatHistory[chatHistory.length - 1];
+                    if (last && last.role === 'model' && !isModelFunctionCallTurn(last)) break;
+                    chatHistory.pop();
+                }
+                // Trim from the front only at clean normal-user-turn boundaries
+                while (chatHistory.length > 24) {
+                    var nextUserIdx = -1;
+                    for (var idx = 1; idx < chatHistory.length; idx++) {
+                        if (isNormalUserTurn(chatHistory[idx])) {
+                            nextUserIdx = idx;
+                            break;
+                        }
+                    }
+                    if (nextUserIdx > 0) {
+                        chatHistory = chatHistory.slice(nextUserIdx);
+                    } else {
+                        break;
+                    }
+                }
+                while (chatHistory.length > 0 && !isNormalUserTurn(chatHistory[0])) {
+                    chatHistory.shift();
+                }
+            }
+
+            sanitizeChatHistory();
             var historyLenBefore = chatHistory.length;
             chatHistory.push({ role: 'user', parts: userParts });
-            if (chatHistory.length > 24) chatHistory = chatHistory.slice(-24);
 
             var M = window.Module;
             var beforeDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : 0;
@@ -1562,7 +1600,8 @@
             var generatedArtThisTurn = false;
             try {
                 var finalReply = '';
-                for (var round = 0; round < 6; round++) {
+                var endedOnModelText = false;
+                for (var round = 0; round < 8; round++) {
                     var resp = await fetch(endpoint, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -1579,7 +1618,10 @@
                     var cand = data.candidates && data.candidates[0];
                     var content = cand && cand.content;
                     var parts = (content && content.parts) || [];
-                    if (content) chatHistory.push(content);
+                    if (content && parts.length > 0) {
+                        if (!content.role) content.role = 'model';
+                        chatHistory.push(content);
+                    }
 
                     var fnResponses = [];
                     var textChunks = [];
@@ -1614,9 +1656,20 @@
 
                     if (fnResponses.length === 0) {
                         finalReply = textChunks.join('\n') || 'Done.';
+                        endedOnModelText = true;
                         break;
                     }
                     chatHistory.push({ role: 'user', parts: fnResponses });
+                }
+
+                // If we hit the round cap right after pushing functionResponses, close the turn cleanly
+                // so the next user message never follows a functionResponse turn directly.
+                if (!endedOnModelText) {
+                    var fallbackMsg = finalReply || (generatedArtThisTurn
+                        ? 'Generated concept artwork above — tap Trace + AI Digitize or tell me what to refine.'
+                        : 'Completed embroidery updates.');
+                    chatHistory.push({ role: 'model', parts: [{ text: fallbackMsg }] });
+                    finalReply = fallbackMsg;
                 }
 
                 if (M && M._eatstitch_api_commit_transaction) M._eatstitch_api_commit_transaction();
@@ -1633,6 +1686,8 @@
                 assistantUI.bubbleEl.textContent = finalReply || (generatedArtThisTurn ? 'Generated concept artwork above — tap Trace + AI Digitize or tell me what to refine.' : 'Completed embroidery updates.');
                 refreshStats();
             } catch (err) {
+                // Roll back chatHistory to before this failed turn so future turns are never poisoned
+                chatHistory = chatHistory.slice(0, historyLenBefore);
                 if (M && M._eatstitch_api_rollback_transaction) M._eatstitch_api_rollback_transaction();
                 assistantUI.turnEl.remove();
                 appendError('Gemini error: ' + (err && err.message ? err.message : String(err)));
