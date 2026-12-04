@@ -1,3 +1,4 @@
+#include "eatstitch/api/embroidery_api.hpp"
 #include "eatstitch/io/pes_io.hpp"
 #include "eatstitch/render/camera_2d.hpp"
 #include "eatstitch/render/stitch_renderer.hpp"
@@ -8,6 +9,7 @@
 #include <GLFW/glfw3.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/html5.h>
 #endif
 
 #include <algorithm>
@@ -57,6 +59,9 @@ struct AppState {
 
     std::vector<uint8_t> export_cache;
     std::string svg_export_cache;
+    eatstitch::EmbroideryAPI api;
+    std::string api_response_cache;
+    std::string api_declarations_cache;
 
     void auto_pick_hoop() {
         for (int i = 0; i < eatstitch::kBrotherHoopCount; ++i) {
@@ -142,6 +147,7 @@ bool load_file_path(const std::string& path) {
         return false;
     }
     g_app.has_svg = false;
+    g_app.api.clear_history();
     g_app.apply_plan(std::move(loaded), true);
     g_app.sim_progress = 1.0f;
     g_app.sim_playing = false;
@@ -273,6 +279,7 @@ int eatstitch_load_pes_from_web(const uint8_t* data, int size) {
         return 0;
     }
     g_app.has_svg = false;
+    g_app.api.clear_history();
     g_app.apply_plan(std::move(loaded), true);
     g_app.sim_progress = 1.0f;
     g_app.sim_playing = false;
@@ -290,6 +297,7 @@ int eatstitch_load_svg_from_web(const uint8_t* data, int size) {
     g_app.svg_doc = std::move(doc);
     g_app.has_svg = true;
     g_app.overrides = eatstitch::StitchEngineOverrides{};
+    g_app.api.clear_history();
     g_app.restitch_svg(true);
     g_app.sim_progress = 1.0f;
     g_app.sim_playing = false;
@@ -341,6 +349,14 @@ void eatstitch_set_sim_playing(int playing) {
     if (g_app.sim_playing && g_app.sim_progress >= 0.999f) {
         g_app.sim_progress = 0.0f;
     }
+}
+
+void eatstitch_set_show_jumps(int show) {
+    g_app.show_jumps = (show != 0);
+}
+
+int eatstitch_get_jump_count() {
+    return static_cast<int>(g_app.plan.total_jump_count());
 }
 
 void eatstitch_set_hoop_preset(int idx) {
@@ -405,6 +421,48 @@ const uint8_t* eatstitch_export_svg_data() {
                : reinterpret_cast<const uint8_t*>(g_app.svg_export_cache.data());
 }
 
+const char* eatstitch_api_call(const char* tool_name, const char* args_json) {
+    g_app.api_response_cache = g_app.api.call_tool_json(
+        tool_name ? tool_name : "",
+        args_json ? args_json : "{}");
+    return g_app.api_response_cache.c_str();
+}
+
+const char* eatstitch_api_declarations_json() {
+    if (g_app.api_declarations_cache.empty()) {
+        g_app.api_declarations_cache = eatstitch::EmbroideryAPI::gemini_function_declarations_json();
+    }
+    return g_app.api_declarations_cache.c_str();
+}
+
+void eatstitch_api_begin_transaction() {
+    g_app.api.begin_transaction();
+}
+
+void eatstitch_api_commit_transaction() {
+    g_app.api.commit_transaction();
+}
+
+void eatstitch_api_rollback_transaction() {
+    g_app.api.rollback_transaction();
+}
+
+int eatstitch_api_undo() {
+    return g_app.api.undo() ? 1 : 0;
+}
+
+int eatstitch_api_redo() {
+    return g_app.api.redo() ? 1 : 0;
+}
+
+int eatstitch_api_can_undo() {
+    return g_app.api.can_undo() ? 1 : 0;
+}
+
+int eatstitch_api_can_redo() {
+    return g_app.api.can_redo() ? 1 : 0;
+}
+
 } // extern "C"
 
 int main(int argc, char** argv) {
@@ -421,8 +479,22 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 #endif
 
-    const int init_w = 1280;
-    const int init_h = 800;
+    int init_w = 1280;
+    int init_h = 800;
+#ifdef __EMSCRIPTEN__
+    {
+        double css_w = 0.0;
+        double css_h = 0.0;
+        emscripten_get_element_css_size("#canvas", &css_w, &css_h);
+        if (css_w <= 0.0 || css_h <= 0.0) {
+            css_w = EM_ASM_DOUBLE({ return window.innerWidth || 1280; });
+            css_h = EM_ASM_DOUBLE({ return window.innerHeight || 800; });
+        }
+        double dpr = std::clamp(emscripten_get_device_pixel_ratio(), 1.0, 2.0);
+        init_w = std::max(1, static_cast<int>(std::floor(css_w * dpr)));
+        init_h = std::max(1, static_cast<int>(std::floor(css_h * dpr)));
+    }
+#endif
     g_app.window = glfwCreateWindow(init_w, init_h, "Eatstitch", nullptr, nullptr);
     if (!g_app.window) {
         std::fprintf(stderr, "[Eatstitch] Failed to create window.\n");
@@ -454,18 +526,36 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    g_app.api.bind(eatstitch::EmbroiderySessionHooks{
+        &g_app.svg_doc,
+        &g_app.plan,
+        &g_app.bounds,
+        &g_app.has_svg,
+        &g_app.hoop_index,
+        &g_app.out_of_hoop,
+        &g_app.overrides,
+        [](bool recenter_camera) {
+            if (g_app.renderer) g_app.renderer->upload_plan(g_app.plan);
+            if (recenter_camera) g_app.fit_camera();
+            update_window_title();
+        }
+    });
+
     bool loaded_cli = false;
     if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
         loaded_cli = load_file_path(argv[1]);
     }
     if (!loaded_cli) {
-        g_app.apply_plan(eatstitch::StitchPlan::create_demo_design(), true);
+        g_app.svg_doc.init_demo_design();
+        g_app.has_svg = true;
+        g_app.overrides = eatstitch::StitchEngineOverrides{};
+        g_app.restitch_svg(true);
         update_window_title();
     }
     g_app.last_time = glfwGetTime();
 
 #ifdef __EMSCRIPTEN__
-    emscripten_set_main_loop(frame_tick, 0, true);
+    emscripten_set_main_loop(frame_tick, 0, false);
 #else
     while (!glfwWindowShouldClose(g_app.window)) {
         frame_tick();

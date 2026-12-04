@@ -1,0 +1,1333 @@
+#include "eatstitch/api/embroidery_api.hpp"
+#include "eatstitch/geom/stroke_font.hpp"
+#include "eatstitch/io/brother_palette.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace eatstitch {
+
+namespace {
+
+std::string to_lower_copy(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string color_to_hex(ColorRGB c) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+    return std::string(buf);
+}
+
+const char* element_kind_name(ElementKind k) {
+    switch (k) {
+        case ElementKind::Fill: return "fill";
+        case ElementKind::RunningStitch: return "running";
+        case ElementKind::SatinColumn: return "satin";
+    }
+    return "fill";
+}
+
+ColorRGB element_primary_color(const EmbroideryElement& el) {
+    if (el.kind == ElementKind::Fill) {
+        return el.has_fill ? el.fill_color : el.stroke_color;
+    }
+    return el.has_stroke ? el.stroke_color : el.fill_color;
+}
+
+StitchBounds compute_element_bounds(const EmbroideryElement& el) {
+    StitchBounds b;
+    for (const auto& sp : el.subpaths) {
+        for (const auto& pt : sp.points) {
+            if (!b.valid) {
+                b.min_x = b.max_x = pt.x;
+                b.min_y = b.max_y = pt.y;
+                b.valid = true;
+            } else {
+                b.min_x = std::min(b.min_x, pt.x);
+                b.max_x = std::max(b.max_x, pt.x);
+                b.min_y = std::min(b.min_y, pt.y);
+                b.max_y = std::max(b.max_y, pt.y);
+            }
+        }
+    }
+    return b;
+}
+
+bool parse_hex_color(const std::string& raw, ColorRGB& out) {
+    std::string s = to_lower_copy(raw);
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    s = s.substr(start, end - start);
+
+    if (s.empty() || s[0] != '#') return false;
+    if (s.size() == 4) {
+        auto hex_nibble = [](char ch) -> int {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+            return -1;
+        };
+        int r = hex_nibble(s[1]);
+        int g = hex_nibble(s[2]);
+        int b = hex_nibble(s[3]);
+        if (r < 0 || g < 0 || b < 0) return false;
+        out = {static_cast<uint8_t>(r * 17), static_cast<uint8_t>(g * 17), static_cast<uint8_t>(b * 17)};
+        return true;
+    }
+    if (s.size() == 7) {
+        unsigned int hex = 0;
+        if (std::sscanf(s.c_str() + 1, "%x", &hex) == 1) {
+            out = {
+                static_cast<uint8_t>((hex >> 16) & 0xFF),
+                static_cast<uint8_t>((hex >> 8) & 0xFF),
+                static_cast<uint8_t>(hex & 0xFF)
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+json::Value make_error(const std::string& msg) {
+    json::Value res = json::Value::object();
+    res["ok"] = false;
+    res["error"] = msg;
+    return res;
+}
+
+json::Value schema_prop(const char* type, const char* desc) {
+    json::Value p = json::Value::object();
+    p["type"] = type;
+    p["description"] = desc;
+    return p;
+}
+
+json::Value schema_array_of_strings(const char* desc) {
+    json::Value p = json::Value::object();
+    p["type"] = "ARRAY";
+    p["description"] = desc;
+    json::Value items = json::Value::object();
+    items["type"] = "STRING";
+    p["items"] = std::move(items);
+    return p;
+}
+
+json::Value make_tool_decl(const char* name, const char* desc, json::Value props, const std::vector<const char*>& required = {}) {
+    json::Value decl = json::Value::object();
+    decl["name"] = name;
+    decl["description"] = desc;
+    json::Value params = json::Value::object();
+    params["type"] = "OBJECT";
+    params["properties"] = std::move(props);
+    if (!required.empty()) {
+        json::Value req = json::Value::array();
+        for (const char* r : required) req.push_back(r);
+        params["required"] = std::move(req);
+    }
+    decl["parameters"] = std::move(params);
+    return decl;
+}
+
+} // namespace
+
+UndoSnapshot EmbroideryAPI::capture_snapshot() const {
+    UndoSnapshot snap;
+    if (hooks_.hoop_index) snap.hoop_index = *hooks_.hoop_index;
+    if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg) {
+        hooks_.svg_doc->sync_params_to_dom();
+        snap.svg_xml = hooks_.svg_doc->save_to_string();
+    }
+    return snap;
+}
+
+bool EmbroideryAPI::restore_snapshot(const UndoSnapshot& snap) {
+    if (hooks_.hoop_index) {
+        *hooks_.hoop_index = std::clamp(snap.hoop_index, 0, kBrotherHoopCount - 1);
+    }
+    if (!snap.svg_xml.empty() && hooks_.svg_doc && hooks_.has_svg) {
+        SvgDocument reloaded;
+        auto res = reloaded.load_from_memory(snap.svg_xml.data(), snap.svg_xml.size());
+        if (!res.ok) return false;
+        *hooks_.svg_doc = std::move(reloaded);
+        *hooks_.has_svg = true;
+    }
+    restitch_and_notify(false);
+    return true;
+}
+
+void EmbroideryAPI::begin_transaction() {
+    if (in_transaction_) return;
+    in_transaction_ = true;
+    transaction_mutated_ = false;
+    pending_snapshot_ = capture_snapshot();
+}
+
+void EmbroideryAPI::commit_transaction() {
+    if (!in_transaction_) return;
+    if (transaction_mutated_) {
+        undo_stack_.push_back(std::move(pending_snapshot_));
+        if (undo_stack_.size() > kMaxUndoDepth) {
+            undo_stack_.erase(undo_stack_.begin());
+        }
+        redo_stack_.clear();
+    }
+    in_transaction_ = false;
+    transaction_mutated_ = false;
+}
+
+void EmbroideryAPI::rollback_transaction() {
+    if (!in_transaction_) return;
+    bool had_mutation = transaction_mutated_;
+    in_transaction_ = false;
+    transaction_mutated_ = false;
+    if (had_mutation) {
+        restore_snapshot(pending_snapshot_);
+    }
+}
+
+void EmbroideryAPI::record_mutation_before_edit() {
+    if (in_transaction_) {
+        transaction_mutated_ = true;
+        return;
+    }
+    undo_stack_.push_back(capture_snapshot());
+    if (undo_stack_.size() > kMaxUndoDepth) {
+        undo_stack_.erase(undo_stack_.begin());
+    }
+    redo_stack_.clear();
+}
+
+void EmbroideryAPI::clear_history() {
+    undo_stack_.clear();
+    redo_stack_.clear();
+    in_transaction_ = false;
+    transaction_mutated_ = false;
+}
+
+bool EmbroideryAPI::undo() {
+    if (undo_stack_.empty()) return false;
+    UndoSnapshot current = capture_snapshot();
+    UndoSnapshot prev = std::move(undo_stack_.back());
+    undo_stack_.pop_back();
+    if (!restore_snapshot(prev)) {
+        undo_stack_.push_back(std::move(prev));
+        return false;
+    }
+    redo_stack_.push_back(std::move(current));
+    return true;
+}
+
+bool EmbroideryAPI::redo() {
+    if (redo_stack_.empty()) return false;
+    UndoSnapshot current = capture_snapshot();
+    UndoSnapshot next = std::move(redo_stack_.back());
+    redo_stack_.pop_back();
+    if (!restore_snapshot(next)) {
+        redo_stack_.push_back(std::move(next));
+        return false;
+    }
+    undo_stack_.push_back(std::move(current));
+    return true;
+}
+
+void EmbroideryAPI::restitch_and_notify(bool recenter_camera) {
+    if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg && hooks_.plan) {
+        // When API edits element params directly, disable global override toggle so per-element edits show cleanly.
+        if (hooks_.overrides) hooks_.overrides->enabled = false;
+        hooks_.svg_doc->sync_params_to_dom();
+        *hooks_.plan = generate_stitch_plan(*hooks_.svg_doc, hooks_.overrides ? *hooks_.overrides : StitchEngineOverrides{});
+    }
+    if (hooks_.plan && hooks_.bounds) {
+        *hooks_.bounds = hooks_.plan->compute_bounds();
+    }
+    if (hooks_.plan && hooks_.hoop_index && hooks_.out_of_hoop) {
+        const auto& h = kBrotherHoops[std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1)];
+        *hooks_.out_of_hoop = !hooks_.plan->fits_in_hoop(h.width_mm, h.height_mm);
+    }
+    if (hooks_.on_updated) {
+        hooks_.on_updated(recenter_camera);
+    }
+}
+
+std::vector<size_t> EmbroideryAPI::resolve_element_indices(const json::Value& ids_val) const {
+    std::vector<size_t> out;
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) return out;
+    const auto& els = hooks_.svg_doc->elements;
+
+    if (ids_val.is_null() || (ids_val.is_array() && ids_val.size() == 0)) {
+        out.reserve(els.size());
+        for (size_t i = 0; i < els.size(); ++i) out.push_back(i);
+        return out;
+    }
+    if (ids_val.is_string()) {
+        std::string s = ids_val.as_string();
+        if (s == "*" || s == "all") {
+            for (size_t i = 0; i < els.size(); ++i) out.push_back(i);
+            return out;
+        }
+        for (size_t i = 0; i < els.size(); ++i) {
+            if (els[i].id == s) out.push_back(i);
+        }
+        return out;
+    }
+    if (ids_val.is_array()) {
+        std::unordered_set<std::string> wanted;
+        bool all = false;
+        for (const auto& item : ids_val.as_array()) {
+            std::string s = item.as_string();
+            if (s == "*" || s == "all") {
+                all = true;
+                break;
+            }
+            wanted.insert(std::move(s));
+        }
+        for (size_t i = 0; i < els.size(); ++i) {
+            if (all || wanted.count(els[i].id)) out.push_back(i);
+        }
+    }
+    return out;
+}
+
+json::Value EmbroideryAPI::build_compact_stats() const {
+    json::Value s = json::Value::object();
+    const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+    const auto& hoop = kBrotherHoops[h_idx];
+
+    s["stitch_count"] = hooks_.plan ? hooks_.plan->total_stitch_count() : size_t{0};
+    s["jump_count"] = hooks_.plan ? hooks_.plan->total_jump_count() : size_t{0};
+    s["color_blocks"] = hooks_.plan ? hooks_.plan->blocks.size() : size_t{0};
+    s["width_mm"] = hooks_.bounds ? hooks_.bounds->width() : 0.0f;
+    s["height_mm"] = hooks_.bounds ? hooks_.bounds->height() : 0.0f;
+    s["hoop_name"] = hoop.name;
+    s["hoop_width_mm"] = hoop.width_mm;
+    s["hoop_height_mm"] = hoop.height_mm;
+    s["out_of_hoop"] = hooks_.out_of_hoop ? *hooks_.out_of_hoop : false;
+    s["can_undo"] = can_undo();
+    s["can_redo"] = can_redo();
+    return s;
+}
+
+json::Value EmbroideryAPI::build_diagnostics_array() const {
+    json::Value warnings = json::Value::array();
+
+    const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+    const auto& hoop = kBrotherHoops[h_idx];
+
+    if (hooks_.out_of_hoop && *hooks_.out_of_hoop && hooks_.bounds) {
+        json::Value w = json::Value::object();
+        w["code"] = "hoop_overflow";
+        w["severity"] = "error";
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "Design (%.1f x %.1f mm) exceeds %s (%.0f x %.0f mm).",
+                      hooks_.bounds->width(), hooks_.bounds->height(),
+                      hoop.name, hoop.width_mm, hoop.height_mm);
+        w["message"] = buf;
+        warnings.push_back(std::move(w));
+    }
+
+    if (hooks_.plan) {
+        size_t jumps = hooks_.plan->total_jump_count();
+        size_t stitches = hooks_.plan->total_stitch_count();
+        if (jumps > 15) {
+            json::Value w = json::Value::object();
+            w["code"] = "high_jump_count";
+            w["severity"] = "warning";
+            w["message"] = "Design has " + std::to_string(jumps) + " jump stitches; consider reordering elements.";
+            warnings.push_back(std::move(w));
+        }
+        if (stitches > 50000) {
+            json::Value w = json::Value::object();
+            w["code"] = "high_stitch_count";
+            w["severity"] = "warning";
+            w["message"] = "High stitch count (" + std::to_string(stitches) + "); check fill density (row_spacing_mm).";
+            warnings.push_back(std::move(w));
+        }
+    }
+
+    if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg) {
+        for (const auto& el : hooks_.svg_doc->elements) {
+            StitchBounds b = compute_element_bounds(el);
+            if (el.kind == ElementKind::Fill) {
+                if (el.params.row_spacing_mm < 0.18f) {
+                    json::Value w = json::Value::object();
+                    w["code"] = "excessive_fill_density";
+                    w["severity"] = "warning";
+                    w["element_id"] = el.id;
+                    w["message"] = "Fill element '" + el.id + "' has very tight row spacing (< 0.18 mm), risking needle breaks.";
+                    warnings.push_back(std::move(w));
+                }
+                if (!el.params.fill_underlay && b.valid && b.width() > 15.0f && b.height() > 15.0f) {
+                    json::Value w = json::Value::object();
+                    w["code"] = "missing_fill_underlay";
+                    w["severity"] = "info";
+                    w["element_id"] = el.id;
+                    w["message"] = "Large fill element '" + el.id + "' has fill_underlay disabled; enabling it reduces puckering.";
+                    warnings.push_back(std::move(w));
+                }
+            } else if (el.kind == ElementKind::SatinColumn) {
+                if (el.params.zigzag_spacing_mm < 0.25f) {
+                    json::Value w = json::Value::object();
+                    w["code"] = "excessive_satin_density";
+                    w["severity"] = "warning";
+                    w["element_id"] = el.id;
+                    w["message"] = "Satin '" + el.id + "' has very tight zigzag spacing (< 0.25 mm).";
+                    warnings.push_back(std::move(w));
+                }
+            }
+            if (b.valid && b.width() < 1.0f && b.height() < 1.0f) {
+                json::Value w = json::Value::object();
+                w["code"] = "tiny_element";
+                w["severity"] = "info";
+                w["element_id"] = el.id;
+                w["message"] = "Element '" + el.id + "' is smaller than 1 mm and may not stitch cleanly.";
+                warnings.push_back(std::move(w));
+            }
+        }
+    }
+
+    return warnings;
+}
+
+json::Value EmbroideryAPI::tool_get_document_summary() {
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["name"] = hooks_.plan ? hooks_.plan->name : "Untitled";
+    res["has_svg"] = (hooks_.has_svg && *hooks_.has_svg);
+    res["stats"] = build_compact_stats();
+
+    json::Value els = json::Value::array();
+    if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg) {
+        for (const auto& el : hooks_.svg_doc->elements) {
+            json::Value item = json::Value::object();
+            item["id"] = el.id;
+            item["layer"] = el.layer_name;
+            item["kind"] = element_kind_name(el.kind);
+            ColorRGB c = element_primary_color(el);
+            item["color_hex"] = color_to_hex(c);
+            uint8_t br = nearest_brother_palette_index(c);
+            item["brother_thread"] = brother_palette_name(br);
+            StitchBounds b = compute_element_bounds(el);
+            if (b.valid) {
+                json::Value bobj = json::Value::object();
+                bobj["x_mm"] = b.min_x;
+                bobj["y_mm"] = b.min_y;
+                bobj["width_mm"] = b.width();
+                bobj["height_mm"] = b.height();
+                item["bounds_mm"] = std::move(bobj);
+            }
+            els.push_back(std::move(item));
+        }
+    }
+    res["elements"] = std::move(els);
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_get_element_details(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded. Load an Ink/Stitch .svg file to inspect element details.");
+    }
+    std::string id = args.get("id").as_string();
+    if (id.empty()) return make_error("Missing required argument 'id'.");
+
+    for (const auto& el : hooks_.svg_doc->elements) {
+        if (el.id != id) continue;
+        json::Value res = json::Value::object();
+        res["ok"] = true;
+        res["id"] = el.id;
+        res["layer"] = el.layer_name;
+        res["kind"] = element_kind_name(el.kind);
+        res["has_fill"] = el.has_fill;
+        res["has_stroke"] = el.has_stroke;
+        res["fill_color"] = color_to_hex(el.fill_color);
+        res["stroke_color"] = color_to_hex(el.stroke_color);
+        res["stroke_width_mm"] = el.stroke_width_mm;
+        res["subpath_count"] = el.subpaths.size();
+
+        StitchBounds b = compute_element_bounds(el);
+        if (b.valid) {
+            json::Value bobj = json::Value::object();
+            bobj["min_x_mm"] = b.min_x;
+            bobj["min_y_mm"] = b.min_y;
+            bobj["width_mm"] = b.width();
+            bobj["height_mm"] = b.height();
+            res["bounds_mm"] = std::move(bobj);
+        }
+
+        json::Value p = json::Value::object();
+        p["angle_deg"] = el.params.angle_deg;
+        p["row_spacing_mm"] = el.params.row_spacing_mm;
+        p["max_stitch_length_mm"] = el.params.max_stitch_length_mm;
+        p["stagger"] = el.params.stagger;
+        p["expand_mm"] = el.params.expand_mm;
+        p["fill_underlay"] = el.params.fill_underlay;
+        p["fill_underlay_row_spacing_mm"] = el.params.fill_underlay_row_spacing_mm;
+        p["fill_underlay_inset_mm"] = el.params.fill_underlay_inset_mm;
+        p["running_stitch_length_mm"] = el.params.running_stitch_length_mm;
+        p["bean_stitch_repeats"] = el.params.bean_stitch_repeats;
+        p["zigzag_spacing_mm"] = el.params.zigzag_spacing_mm;
+        p["pull_compensation_mm"] = el.params.pull_compensation_mm;
+        p["ties"] = el.params.ties;
+        p["trim_after"] = el.params.trim_after;
+        res["params"] = std::move(p);
+        return res;
+    }
+    return make_error("Element not found: " + id);
+}
+
+json::Value EmbroideryAPI::tool_diagnose_design() {
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    json::Value warnings = build_diagnostics_array();
+    res["healthy"] = (warnings.size() == 0);
+    res["warnings"] = std::move(warnings);
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_set_stitch_params(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for the given 'ids'.");
+    }
+
+    const json::Value& params = args.contains("params") ? args.get("params") : args;
+    if (!params.is_object()) {
+        return make_error("Expected 'params' object.");
+    }
+
+    record_mutation_before_edit();
+
+    for (size_t idx : indices) {
+        auto& p = hooks_.svg_doc->elements[idx].params;
+        if (params.contains("angle_deg")) p.angle_deg = params.get("angle_deg").as_float(p.angle_deg);
+        if (params.contains("row_spacing_mm")) p.row_spacing_mm = std::clamp(params.get("row_spacing_mm").as_float(p.row_spacing_mm), 0.12f, 2.0f);
+        if (params.contains("max_stitch_length_mm")) p.max_stitch_length_mm = std::clamp(params.get("max_stitch_length_mm").as_float(p.max_stitch_length_mm), 1.0f, 10.0f);
+        if (params.contains("stagger")) p.stagger = std::clamp(params.get("stagger").as_int(p.stagger), 1, 12);
+        if (params.contains("expand_mm")) p.expand_mm = std::clamp(params.get("expand_mm").as_float(p.expand_mm), -2.0f, 3.0f);
+        if (params.contains("fill_underlay")) p.fill_underlay = params.get("fill_underlay").as_bool(p.fill_underlay);
+        if (params.contains("fill_underlay_row_spacing_mm")) p.fill_underlay_row_spacing_mm = std::clamp(params.get("fill_underlay_row_spacing_mm").as_float(p.fill_underlay_row_spacing_mm), 0.5f, 8.0f);
+        if (params.contains("fill_underlay_inset_mm")) p.fill_underlay_inset_mm = std::clamp(params.get("fill_underlay_inset_mm").as_float(p.fill_underlay_inset_mm), 0.0f, 3.0f);
+        if (params.contains("running_stitch_length_mm")) p.running_stitch_length_mm = std::clamp(params.get("running_stitch_length_mm").as_float(p.running_stitch_length_mm), 0.5f, 8.0f);
+        if (params.contains("bean_stitch_repeats")) p.bean_stitch_repeats = std::clamp(params.get("bean_stitch_repeats").as_int(p.bean_stitch_repeats), 0, 5);
+        if (params.contains("zigzag_spacing_mm")) p.zigzag_spacing_mm = std::clamp(params.get("zigzag_spacing_mm").as_float(p.zigzag_spacing_mm), 0.2f, 2.0f);
+        if (params.contains("pull_compensation_mm")) p.pull_compensation_mm = std::clamp(params.get("pull_compensation_mm").as_float(p.pull_compensation_mm), -1.0f, 2.0f);
+        if (params.contains("ties")) p.ties = std::clamp(params.get("ties").as_int(p.ties), 0, 3);
+        if (params.contains("trim_after")) p.trim_after = params.get("trim_after").as_bool(p.trim_after);
+    }
+
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["changed"] = indices.size();
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_set_thread_color(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for the given 'ids'.");
+    }
+
+    std::string color_str = args.get("color").as_string();
+    if (color_str.empty()) return make_error("Missing required argument 'color'.");
+
+    ColorRGB target_rgb{};
+    std::string resolved_name;
+    BrotherThreadEntry brother{};
+    if (parse_hex_color(color_str, target_rgb)) {
+        if (args.get("snap_to_brother").as_bool(false)) {
+            uint8_t br = nearest_brother_palette_index(target_rgb);
+            target_rgb = brother_palette_color(br);
+            resolved_name = brother_palette_name(br);
+        } else {
+            resolved_name = brother_palette_name(nearest_brother_palette_index(target_rgb));
+        }
+    } else if (find_brother_thread(color_str, brother)) {
+        target_rgb = brother.rgb;
+        resolved_name = brother.name;
+    } else {
+        return make_error("Unrecognized color '" + color_str + "'. Use hex (#RRGGBB) or a Brother thread name/code (e.g. 'Red', '800', 'Royal Purple').");
+    }
+
+    record_mutation_before_edit();
+
+    for (size_t idx : indices) {
+        auto& el = hooks_.svg_doc->elements[idx];
+        if (el.kind == ElementKind::Fill) {
+            el.fill_color = target_rgb;
+            el.has_fill = true;
+        } else {
+            el.stroke_color = target_rgb;
+            el.has_stroke = true;
+        }
+    }
+
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["changed"] = indices.size();
+    res["color_hex"] = color_to_hex(target_rgb);
+    res["brother_thread"] = resolved_name;
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_set_stitch_type(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for the given 'ids'.");
+    }
+
+    std::string type_str = to_lower_copy(args.get("type").as_string());
+    ElementKind new_kind = ElementKind::Fill;
+    int bean_repeats = -1;
+    if (type_str == "fill" || type_str == "tatami") {
+        new_kind = ElementKind::Fill;
+    } else if (type_str == "satin" || type_str == "satin_column") {
+        new_kind = ElementKind::SatinColumn;
+    } else if (type_str == "running" || type_str == "running_stitch") {
+        new_kind = ElementKind::RunningStitch;
+        bean_repeats = 0;
+    } else if (type_str == "bean" || type_str == "triple") {
+        new_kind = ElementKind::RunningStitch;
+        bean_repeats = 1;
+    } else {
+        return make_error("Invalid stitch type '" + type_str + "'. Expected: fill, satin, running, or bean.");
+    }
+
+    record_mutation_before_edit();
+
+    for (size_t idx : indices) {
+        auto& el = hooks_.svg_doc->elements[idx];
+        ColorRGB col = element_primary_color(el);
+        el.kind = new_kind;
+        el.params.satin_column = (new_kind == ElementKind::SatinColumn);
+        if (new_kind == ElementKind::Fill) {
+            el.has_fill = true;
+            el.fill_color = col;
+        } else {
+            el.has_stroke = true;
+            el.stroke_color = col;
+            if (bean_repeats >= 0) el.params.bean_stitch_repeats = bean_repeats;
+        }
+    }
+
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["changed"] = indices.size();
+    res["type"] = type_str;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_reorder_elements(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    const auto& order_val = args.get("ordered_ids");
+    if (!order_val.is_array() || order_val.size() == 0) {
+        return make_error("Missing required array 'ordered_ids'.");
+    }
+
+    auto& els = hooks_.svg_doc->elements;
+    std::unordered_map<std::string, size_t> id_to_idx;
+    for (size_t i = 0; i < els.size(); ++i) id_to_idx[els[i].id] = i;
+
+    std::vector<size_t> new_order;
+    std::unordered_set<size_t> seen;
+    for (const auto& v : order_val.as_array()) {
+        auto it = id_to_idx.find(v.as_string());
+        if (it != id_to_idx.end() && seen.insert(it->second).second) {
+            new_order.push_back(it->second);
+        }
+    }
+    if (new_order.empty()) {
+        return make_error("None of the provided 'ordered_ids' matched elements in the document.");
+    }
+    // Append any unspecified elements in their original relative order
+    for (size_t i = 0; i < els.size(); ++i) {
+        if (!seen.count(i)) new_order.push_back(i);
+    }
+
+    record_mutation_before_edit();
+
+    std::vector<EmbroideryElement> reordered;
+    reordered.reserve(els.size());
+    for (size_t idx : new_order) {
+        reordered.push_back(std::move(els[idx]));
+    }
+    els = std::move(reordered);
+
+    // Reorder XML sibling nodes that share the same parent so saved SVG reflects the new stitch sequence.
+    for (size_t i = 1; i < els.size(); ++i) {
+        pugi::xml_node prev = els[i - 1].xml_node;
+        pugi::xml_node curr = els[i].xml_node;
+        if (prev && curr && prev.parent() == curr.parent()) {
+            prev.parent().insert_move_after(curr, prev);
+        }
+    }
+
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["element_count"] = els.size();
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_set_hoop(const json::Value& args) {
+    if (!hooks_.hoop_index) return make_error("Hoop state is not bound.");
+
+    int target_idx = -1;
+    const auto& preset = args.get("preset");
+    if (preset.is_number()) {
+        target_idx = std::clamp(preset.as_int(0), 0, kBrotherHoopCount - 1);
+    } else if (preset.is_string()) {
+        std::string q = to_lower_copy(preset.as_string());
+        if (q.find("4x4") != std::string::npos || q.find("100") != std::string::npos) target_idx = 0;
+        else if (q.find("5x7") != std::string::npos || q.find("130") != std::string::npos || q.find("180") != std::string::npos) target_idx = 1;
+        else if (q.find("6x10") != std::string::npos || q.find("160") != std::string::npos || q.find("260") != std::string::npos) target_idx = 2;
+        else if (q.find("8x12") != std::string::npos || q.find("200") != std::string::npos || q.find("300") != std::string::npos) target_idx = 3;
+    }
+    if (target_idx < 0) {
+        return make_error("Unknown hoop preset. Use '4x4' (100x100), '5x7' (130x180), '6x10' (160x260), or '8x12' (200x300).");
+    }
+
+    record_mutation_before_edit();
+    *hooks_.hoop_index = target_idx;
+    restitch_and_notify(true);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["hoop_index"] = target_idx;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_replace_element_path(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    std::string id = args.get("id").as_string();
+    std::string svg_d = args.get("svg_d").as_string();
+    if (id.empty() || svg_d.empty()) {
+        return make_error("Missing required arguments 'id' and 'svg_d'.");
+    }
+
+    record_mutation_before_edit();
+    if (!hooks_.svg_doc->replace_element_path_mm(id, svg_d)) {
+        return make_error("Failed to replace path for element '" + id + "'. Verify the element ID and SVG path 'd' syntax.");
+    }
+
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = id;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_add_path(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg) {
+        return make_error("SVG document state is not bound.");
+    }
+    std::string svg_d = args.get("svg_d").as_string();
+    if (svg_d.empty()) {
+        return make_error("Missing required argument 'svg_d'.");
+    }
+
+    std::string type_str = to_lower_copy(args.get("stitch_type").as_string_or("fill"));
+    ElementKind kind = ElementKind::Fill;
+    EmbroideryParams params;
+    if (type_str == "satin" || type_str == "satin_column") {
+        kind = ElementKind::SatinColumn;
+        params.satin_column = true;
+    } else if (type_str == "running" || type_str == "running_stitch") {
+        kind = ElementKind::RunningStitch;
+    } else if (type_str == "bean" || type_str == "triple") {
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 1;
+    }
+
+    if (args.contains("params") && args.get("params").is_object()) {
+        const auto& p = args.get("params");
+        if (p.contains("angle_deg")) params.angle_deg = p.get("angle_deg").as_float(params.angle_deg);
+        if (p.contains("row_spacing_mm")) params.row_spacing_mm = std::clamp(p.get("row_spacing_mm").as_float(params.row_spacing_mm), 0.12f, 2.0f);
+        if (p.contains("max_stitch_length_mm")) params.max_stitch_length_mm = std::clamp(p.get("max_stitch_length_mm").as_float(params.max_stitch_length_mm), 1.0f, 10.0f);
+        if (p.contains("fill_underlay")) params.fill_underlay = p.get("fill_underlay").as_bool(params.fill_underlay);
+        if (p.contains("running_stitch_length_mm")) params.running_stitch_length_mm = std::clamp(p.get("running_stitch_length_mm").as_float(params.running_stitch_length_mm), 0.5f, 8.0f);
+        if (p.contains("bean_stitch_repeats")) params.bean_stitch_repeats = std::clamp(p.get("bean_stitch_repeats").as_int(params.bean_stitch_repeats), 0, 5);
+        if (p.contains("zigzag_spacing_mm")) params.zigzag_spacing_mm = std::clamp(p.get("zigzag_spacing_mm").as_float(params.zigzag_spacing_mm), 0.2f, 2.0f);
+        if (p.contains("pull_compensation_mm")) params.pull_compensation_mm = std::clamp(p.get("pull_compensation_mm").as_float(params.pull_compensation_mm), -1.0f, 2.0f);
+    }
+
+    ColorRGB color{236, 0, 0}; // Default Brother Red
+    std::string color_str = args.get("color").as_string();
+    if (!color_str.empty()) {
+        BrotherThreadEntry brother{};
+        if (!parse_hex_color(color_str, color)) {
+            if (find_brother_thread(color_str, brother)) {
+                color = brother.rgb;
+            } else {
+                return make_error("Unrecognized color '" + color_str + "'. Use hex (#RRGGBB) or a Brother thread name/code.");
+            }
+        }
+    }
+
+    record_mutation_before_edit();
+
+    bool created_blank = false;
+    if (!*hooks_.has_svg) {
+        const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+        const auto& hoop = kBrotherHoops[h_idx];
+        hooks_.svg_doc->init_blank(hoop.width_mm, hoop.height_mm, "AI Design");
+        *hooks_.has_svg = true;
+        created_blank = true;
+    }
+
+    std::string out_id;
+    if (!hooks_.svg_doc->add_path_mm(args.get("id").as_string(), svg_d, kind, color, params, out_id)) {
+        return make_error("Failed to add path. Ensure 'svg_d' contains valid SVG path commands (M/L/C/Q/A/Z) in mm.");
+    }
+
+    restitch_and_notify(created_blank);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = out_id;
+    res["color_hex"] = color_to_hex(color);
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_add_text(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg) {
+        return make_error("SVG document state is not bound.");
+    }
+    std::string text = args.get("text").as_string();
+    if (text.empty()) {
+        return make_error("Missing required argument 'text'.");
+    }
+
+    float height_mm = std::clamp(args.contains("height_mm") ? args.get("height_mm").as_float(14.0f) : 14.0f, 4.0f, 80.0f);
+    float spacing = args.contains("letter_spacing") ? args.get("letter_spacing").as_float(0.25f) : 0.25f;
+
+    // Default center: over_element_id bounds -> overall SVG elements center -> canvas center
+    float cx = 50.0f;
+    float cy = 50.0f;
+    if (*hooks_.has_svg) {
+        cx = 0.5f * hooks_.svg_doc->width_mm;
+        cy = 0.5f * hooks_.svg_doc->height_mm;
+        std::string over_id = args.get("over_element_id").as_string();
+        bool found_center = false;
+        if (!over_id.empty()) {
+            for (const auto& el : hooks_.svg_doc->elements) {
+                if (el.id == over_id) {
+                    StitchBounds b = compute_element_bounds(el);
+                    if (b.valid) { cx = b.center_x(); cy = b.center_y(); found_center = true; }
+                    break;
+                }
+            }
+        }
+        if (!found_center && !hooks_.svg_doc->elements.empty()) {
+            StitchBounds all;
+            for (const auto& el : hooks_.svg_doc->elements) {
+                StitchBounds b = compute_element_bounds(el);
+                if (!b.valid) continue;
+                if (!all.valid) all = b;
+                else {
+                    all.min_x = std::min(all.min_x, b.min_x);
+                    all.max_x = std::max(all.max_x, b.max_x);
+                    all.min_y = std::min(all.min_y, b.min_y);
+                    all.max_y = std::max(all.max_y, b.max_y);
+                }
+            }
+            if (all.valid) { cx = all.center_x(); cy = all.center_y(); }
+        }
+    }
+    if (args.contains("x_mm")) cx = args.get("x_mm").as_float(cx);
+    if (args.contains("y_mm")) cy = args.get("y_mm").as_float(cy);
+
+    std::string type_str = to_lower_copy(args.get("stitch_type").as_string_or("bean"));
+    bool as_fill = (type_str == "fill" || type_str == "tatami" || type_str == "block");
+    ElementKind kind = as_fill ? ElementKind::Fill : ElementKind::RunningStitch;
+    EmbroideryParams params;
+    if (as_fill) {
+        params.row_spacing_mm = 0.25f;
+        params.fill_underlay = (height_mm >= 16.0f);
+    } else {
+        params.running_stitch_length_mm = 2.0f;
+        params.bean_stitch_repeats = (type_str == "running") ? 0 : 1;
+    }
+
+    ColorRGB color{255, 66, 22}; // Brother Orange fallback
+    std::string color_str = args.get("color").as_string_or("White");
+    BrotherThreadEntry brother{};
+    if (!parse_hex_color(color_str, color)) {
+        if (find_brother_thread(color_str, brother)) {
+            color = brother.rgb;
+        } else {
+            return make_error("Unrecognized color '" + color_str + "'. Use hex (#RRGGBB) or a Brother thread name/code.");
+        }
+    }
+
+    std::string svg_d = geom::generate_text_svg_path_mm(text, cx, cy, height_mm, as_fill, spacing);
+    if (svg_d.empty()) {
+        return make_error("Could not generate embroidery path for text '" + text + "'.");
+    }
+
+    record_mutation_before_edit();
+
+    bool created_blank = false;
+    if (!*hooks_.has_svg) {
+        const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+        const auto& hoop = kBrotherHoops[h_idx];
+        hooks_.svg_doc->init_blank(hoop.width_mm, hoop.height_mm, "AI Design");
+        *hooks_.has_svg = true;
+        created_blank = true;
+    }
+
+    std::string desired_id = args.get("id").as_string_or("text_" + text);
+    for (char& ch : desired_id) {
+        if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_') ch = '_';
+    }
+    std::string out_id;
+    if (!hooks_.svg_doc->add_path_mm(desired_id, svg_d, kind, color, params, out_id)) {
+        return make_error("Failed to insert generated text path.");
+    }
+
+    restitch_and_notify(created_blank);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = out_id;
+    res["text"] = text;
+    res["stitch_type"] = as_fill ? "fill" : (params.bean_stitch_repeats > 0 ? "bean" : "running");
+    res["color_hex"] = color_to_hex(color);
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_add_shape(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg) {
+        return make_error("SVG document state is not bound.");
+    }
+    std::string shape = args.get("shape").as_string();
+    if (shape.empty()) {
+        return make_error("Missing required argument 'shape' (e.g. star, cross, heart, circle, rect, diamond, triangle, hexagon).");
+    }
+
+    std::string replace_id = args.get("replace_id").as_string();
+    float cx = *hooks_.has_svg ? 0.5f * hooks_.svg_doc->width_mm : 50.0f;
+    float cy = *hooks_.has_svg ? 0.5f * hooks_.svg_doc->height_mm : 50.0f;
+    float w = 40.0f;
+    float h = 40.0f;
+
+    if (!replace_id.empty() && *hooks_.has_svg) {
+        for (const auto& el : hooks_.svg_doc->elements) {
+            if (el.id == replace_id) {
+                StitchBounds b = compute_element_bounds(el);
+                if (b.valid) {
+                    cx = b.center_x();
+                    cy = b.center_y();
+                    w = std::max(5.0f, b.width());
+                    h = std::max(5.0f, b.height());
+                }
+                break;
+            }
+        }
+    }
+
+    if (args.contains("x_mm")) cx = args.get("x_mm").as_float(cx);
+    if (args.contains("y_mm")) cy = args.get("y_mm").as_float(cy);
+    if (args.contains("width_mm")) w = std::clamp(args.get("width_mm").as_float(w), 2.0f, 300.0f);
+    if (args.contains("height_mm")) h = std::clamp(args.get("height_mm").as_float(h), 2.0f, 300.0f);
+    int pts = args.contains("points") ? args.get("points").as_int(5) : 5;
+
+    std::string svg_d = geom::generate_shape_svg_path_mm(shape, cx, cy, w, h, pts);
+    if (svg_d.empty()) {
+        return make_error("Unknown shape '" + shape + "'. Supported: star, cross, heart, circle, ellipse, rect, rounded_rect, diamond, triangle, hexagon, polygon.");
+    }
+
+    if (!replace_id.empty()) {
+        if (!*hooks_.has_svg) return make_error("No SVG document loaded to replace element '" + replace_id + "'.");
+        record_mutation_before_edit();
+        if (!hooks_.svg_doc->replace_element_path_mm(replace_id, svg_d)) {
+            return make_error("Element not found for replace_id: " + replace_id);
+        }
+        restitch_and_notify(false);
+        json::Value res = json::Value::object();
+        res["ok"] = true;
+        res["id"] = replace_id;
+        res["shape"] = shape;
+        res["stats"] = build_compact_stats();
+        res["warnings"] = build_diagnostics_array();
+        return res;
+    }
+
+    std::string type_str = to_lower_copy(args.get("stitch_type").as_string_or("fill"));
+    ElementKind kind = ElementKind::Fill;
+    EmbroideryParams params;
+    if (type_str == "running" || type_str == "running_stitch") {
+        kind = ElementKind::RunningStitch;
+    } else if (type_str == "bean" || type_str == "triple") {
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 1;
+    }
+
+    ColorRGB color{236, 0, 0};
+    std::string color_str = args.get("color").as_string();
+    if (!color_str.empty()) {
+        BrotherThreadEntry brother{};
+        if (!parse_hex_color(color_str, color)) {
+            if (find_brother_thread(color_str, brother)) color = brother.rgb;
+            else return make_error("Unrecognized color '" + color_str + "'.");
+        }
+    }
+
+    record_mutation_before_edit();
+    bool created_blank = false;
+    if (!*hooks_.has_svg) {
+        const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+        const auto& hoop = kBrotherHoops[h_idx];
+        hooks_.svg_doc->init_blank(hoop.width_mm, hoop.height_mm, "AI Design");
+        *hooks_.has_svg = true;
+        created_blank = true;
+    }
+
+    std::string desired_id = args.get("id").as_string_or(shape);
+    std::string out_id;
+    if (!hooks_.svg_doc->add_path_mm(desired_id, svg_d, kind, color, params, out_id)) {
+        return make_error("Failed to add shape '" + shape + "'.");
+    }
+
+    restitch_and_notify(created_blank);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = out_id;
+    res["shape"] = shape;
+    res["color_hex"] = color_to_hex(color);
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_delete_elements(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for 'ids'.");
+    }
+    std::vector<std::string> ids;
+    ids.reserve(indices.size());
+    for (size_t idx : indices) ids.push_back(hooks_.svg_doc->elements[idx].id);
+
+    record_mutation_before_edit();
+    size_t deleted = hooks_.svg_doc->delete_elements_by_ids(ids);
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["deleted"] = deleted;
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_transform_elements(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for 'ids'.");
+    }
+    std::vector<std::string> ids;
+    ids.reserve(indices.size());
+    for (size_t idx : indices) ids.push_back(hooks_.svg_doc->elements[idx].id);
+
+    float dx = args.get("translate_x_mm").as_float(0.0f);
+    float dy = args.get("translate_y_mm").as_float(0.0f);
+    float uniform_scale = args.contains("scale") ? args.get("scale").as_float(1.0f) : 1.0f;
+    float sx = args.contains("scale_x") ? args.get("scale_x").as_float(uniform_scale) : uniform_scale;
+    float sy = args.contains("scale_y") ? args.get("scale_y").as_float(uniform_scale) : uniform_scale;
+    float rot = args.get("rotate_deg").as_float(0.0f);
+    sx = std::clamp(sx, 0.05f, 20.0f);
+    sy = std::clamp(sy, 0.05f, 20.0f);
+
+    record_mutation_before_edit();
+    size_t changed = hooks_.svg_doc->transform_elements_mm(ids, dx, dy, sx, sy, rot);
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["changed"] = changed;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_undo() {
+    if (!undo()) return make_error("Nothing to undo.");
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_redo() {
+    if (!redo()) return make_error("Nothing to redo.");
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
+json::Value EmbroideryAPI::call_tool(const std::string& name, const json::Value& args) {
+    if (name == "get_document_summary") return tool_get_document_summary();
+    if (name == "get_element_details") return tool_get_element_details(args);
+    if (name == "diagnose_design") return tool_diagnose_design();
+    if (name == "set_stitch_params") return tool_set_stitch_params(args);
+    if (name == "set_thread_color") return tool_set_thread_color(args);
+    if (name == "set_stitch_type") return tool_set_stitch_type(args);
+    if (name == "reorder_elements") return tool_reorder_elements(args);
+    if (name == "set_hoop") return tool_set_hoop(args);
+    if (name == "replace_element_path") return tool_replace_element_path(args);
+    if (name == "add_path") return tool_add_path(args);
+    if (name == "add_text") return tool_add_text(args);
+    if (name == "add_shape") return tool_add_shape(args);
+    if (name == "delete_elements") return tool_delete_elements(args);
+    if (name == "transform_elements") return tool_transform_elements(args);
+    if (name == "undo") return tool_undo();
+    if (name == "redo") return tool_redo();
+    return make_error("Unknown tool: " + name);
+}
+
+std::string EmbroideryAPI::call_tool_json(const std::string& name, const std::string& args_json) {
+    json::Value args = json::Value::object();
+    if (!args_json.empty()) {
+        auto parsed = json::parse(args_json);
+        if (!parsed.ok) {
+            return json::stringify(make_error("Invalid JSON arguments: " + parsed.error));
+        }
+        args = std::move(parsed.value);
+    }
+    return json::stringify(call_tool(name, args));
+}
+
+json::Value EmbroideryAPI::gemini_function_declarations() {
+    json::Value decls = json::Value::array();
+
+    decls.push_back(make_tool_decl(
+        "get_document_summary",
+        "Inspect the loaded embroidery document: hoop size, design dimensions in mm, stitch/jump/color counts, and all element IDs, types, colors, and bounding boxes.",
+        json::Value::object()));
+
+    {
+        json::Value props = json::Value::object();
+        props["id"] = schema_prop("STRING", "Element ID from get_document_summary.");
+        decls.push_back(make_tool_decl(
+            "get_element_details",
+            "Get detailed Ink/Stitch parameters, bounds, and color info for a single element.",
+            std::move(props), {"id"}));
+    }
+
+    decls.push_back(make_tool_decl(
+        "diagnose_design",
+        "Run embroidery quality checks (hoop overflow, excessive jump stitches, tight density, missing underlay, tiny elements).",
+        json::Value::object()));
+
+    {
+        json::Value props = json::Value::object();
+        props["ids"] = schema_array_of_strings("Element IDs to update, or ['*'] for all elements.");
+        json::Value param_props = json::Value::object();
+        param_props["angle_deg"] = schema_prop("NUMBER", "Tatami fill stitch angle in degrees.");
+        param_props["row_spacing_mm"] = schema_prop("NUMBER", "Distance between tatami fill rows in mm (default 0.25, smaller = denser).");
+        param_props["max_stitch_length_mm"] = schema_prop("NUMBER", "Maximum stitch length in mm (default 3.0).");
+        param_props["stagger"] = schema_prop("INTEGER", "Tatami stagger rows (default 4).");
+        param_props["expand_mm"] = schema_prop("NUMBER", "Expand/shrink fill boundary in mm (pull comp).");
+        param_props["fill_underlay"] = schema_prop("BOOLEAN", "Enable/disable tatami fill underlay.");
+        param_props["fill_underlay_row_spacing_mm"] = schema_prop("NUMBER", "Underlay row spacing in mm.");
+        param_props["fill_underlay_inset_mm"] = schema_prop("NUMBER", "Underlay inset margin in mm.");
+        param_props["running_stitch_length_mm"] = schema_prop("NUMBER", "Running stitch length in mm (default 2.5).");
+        param_props["bean_stitch_repeats"] = schema_prop("INTEGER", "Bean/triple stitch repeats (0 = single running, 1 = triple/bean).");
+        param_props["zigzag_spacing_mm"] = schema_prop("NUMBER", "Satin column density / zigzag spacing in mm (default 0.4).");
+        param_props["pull_compensation_mm"] = schema_prop("NUMBER", "Satin column pull compensation in mm.");
+        param_props["ties"] = schema_prop("INTEGER", "Lock stitches: 0=both, 1=before, 2=after, 3=neither.");
+        param_props["trim_after"] = schema_prop("BOOLEAN", "Emit thread trim after element.");
+
+        json::Value params_obj = json::Value::object();
+        params_obj["type"] = "OBJECT";
+        params_obj["description"] = "One or more Ink/Stitch parameters to update.";
+        params_obj["properties"] = std::move(param_props);
+        props["params"] = std::move(params_obj);
+
+        decls.push_back(make_tool_decl(
+            "set_stitch_params",
+            "Update Ink/Stitch stitch parameters (density, angle, underlay, pull comp, stitch length, etc.) on one or more elements and re-stitch live.",
+            std::move(props), {"ids", "params"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["ids"] = schema_array_of_strings("Element IDs to recolor, or ['*'] for all.");
+        props["color"] = schema_prop("STRING", "Hex color (e.g. '#ec0000') or Brother thread name/code (e.g. 'Red', '800', 'Royal Purple').");
+        props["snap_to_brother"] = schema_prop("BOOLEAN", "If true, snap hex colors to the nearest Brother PEC thread palette color.");
+        decls.push_back(make_tool_decl(
+            "set_thread_color",
+            "Change the thread color of one or more elements using hex or a Brother thread name/catalog code.",
+            std::move(props), {"ids", "color"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["ids"] = schema_array_of_strings("Element IDs to convert.");
+        props["type"] = schema_prop("STRING", "Target stitch type: 'fill', 'satin', 'running', or 'bean'.");
+        decls.push_back(make_tool_decl(
+            "set_stitch_type",
+            "Convert elements between tatami fill, satin column, running stitch, and bean/triple stitch.",
+            std::move(props), {"ids", "type"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["ordered_ids"] = schema_array_of_strings("Element IDs in the desired stitch-out order.");
+        decls.push_back(make_tool_decl(
+            "reorder_elements",
+            "Reorder the stitch-out sequence of elements in the design.",
+            std::move(props), {"ordered_ids"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["preset"] = schema_prop("STRING", "Brother hoop preset: '4x4' (100x100 mm), '5x7' (130x180 mm), '6x10' (160x260 mm), or '8x12' (200x300 mm).");
+        decls.push_back(make_tool_decl(
+            "set_hoop",
+            "Switch the active Brother embroidery hoop overlay and re-check hoop bounds.",
+            std::move(props), {"preset"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["id"] = schema_prop("STRING", "Existing element ID to reshape (from get_document_summary).");
+        props["svg_d"] = schema_prop("STRING", "New SVG path 'd' attribute string in physical millimeters (M/L/H/V/C/S/Q/T/A/Z). Use the element's bounds_mm to position the new shape in the same region.");
+        decls.push_back(make_tool_decl(
+            "replace_element_path",
+            "Replace an existing element's vector shape with a new SVG path in mm (e.g. turn a star into a cross) while preserving its thread color, layer, stitch order, and inkstitch parameters.",
+            std::move(props), {"id", "svg_d"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["svg_d"] = schema_prop("STRING", "SVG path 'd' string in physical millimeters (M/L/H/V/C/S/Q/T/A/Z).");
+        props["stitch_type"] = schema_prop("STRING", "Stitch type: 'fill' (default), 'satin', 'running', or 'bean'.");
+        props["color"] = schema_prop("STRING", "Hex color (#RRGGBB) or Brother thread name/code (e.g. 'Red', '800', 'Royal Purple').");
+        props["id"] = schema_prop("STRING", "Optional descriptive element ID (e.g. 'cross_fill').");
+        decls.push_back(make_tool_decl(
+            "add_path",
+            "Create a new vector embroidery element from an SVG path in millimeters. Works on existing documents or starts a new blank design if none is loaded.",
+            std::move(props), {"svg_d"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["ids"] = schema_array_of_strings("Element IDs to delete.");
+        decls.push_back(make_tool_decl(
+            "delete_elements",
+            "Delete one or more elements from the embroidery document.",
+            std::move(props), {"ids"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["ids"] = schema_array_of_strings("Element IDs to transform, or ['*'] for all elements.");
+        props["translate_x_mm"] = schema_prop("NUMBER", "Horizontal translation in mm (+right, -left).");
+        props["translate_y_mm"] = schema_prop("NUMBER", "Vertical translation in mm (+down, -up).");
+        props["scale"] = schema_prop("NUMBER", "Uniform scale factor around the group center (e.g. 0.8 shrinks by 20%, 1.2 grows by 20%).");
+        props["scale_x"] = schema_prop("NUMBER", "Optional X-axis scale factor (overrides scale on X).");
+        props["scale_y"] = schema_prop("NUMBER", "Optional Y-axis scale factor (overrides scale on Y).");
+        props["rotate_deg"] = schema_prop("NUMBER", "Clockwise rotation in degrees around the group center.");
+        decls.push_back(make_tool_decl(
+            "transform_elements",
+            "Move, scale, and/or rotate one or more elements in physical millimeters while preserving stitch density.",
+            std::move(props), {"ids"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["text"] = schema_prop("STRING", "Text string to embroider (A-Z, a-z, 0-9, punctuation).");
+        props["over_element_id"] = schema_prop("STRING", "Optional element ID to center the text directly on top of (e.g. 'star_fill').");
+        props["x_mm"] = schema_prop("NUMBER", "Optional horizontal center in mm (defaults to over_element_id or design center).");
+        props["y_mm"] = schema_prop("NUMBER", "Optional vertical center in mm (defaults to over_element_id or design center).");
+        props["height_mm"] = schema_prop("NUMBER", "Cap height in mm (default 14.0; use 8-18 mm for bean/running, 16-35 mm for bold fill).");
+        props["stitch_type"] = schema_prop("STRING", "'bean' (default crisp triple stitch), 'fill' (bold inflated block fill), or 'running'.");
+        props["color"] = schema_prop("STRING", "Hex color (#RRGGBB) or Brother thread name/code (e.g. 'Orange', 'White', 'Red', '800').");
+        props["letter_spacing"] = schema_prop("NUMBER", "Optional spacing ratio between letters (default 0.25).");
+        props["id"] = schema_prop("STRING", "Optional element ID.");
+        decls.push_back(make_tool_decl(
+            "add_text",
+            "Add crisp, machine-embroiderable lettering layered on top of the design. ALWAYS use add_text instead of hand-drawing letters with add_path.",
+            std::move(props), {"text"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["shape"] = schema_prop("STRING", "Shape name: 'star', 'cross', 'heart', 'circle', 'ellipse', 'rect', 'rounded_rect', 'diamond', 'triangle', 'hexagon', or 'polygon'.");
+        props["replace_id"] = schema_prop("STRING", "Optional existing element ID to replace in-place (preserves position, size, color, layer, and stitch params—ideal for e.g. turning a star into a cross).");
+        props["x_mm"] = schema_prop("NUMBER", "Center X in mm.");
+        props["y_mm"] = schema_prop("NUMBER", "Center Y in mm.");
+        props["width_mm"] = schema_prop("NUMBER", "Width in mm.");
+        props["height_mm"] = schema_prop("NUMBER", "Height in mm.");
+        props["points"] = schema_prop("INTEGER", "Number of points/sides for 'star' or 'polygon' (default 5).");
+        props["stitch_type"] = schema_prop("STRING", "'fill' (default), 'running', or 'bean'.");
+        props["color"] = schema_prop("STRING", "Hex color or Brother thread name/code.");
+        props["id"] = schema_prop("STRING", "Optional element ID.");
+        decls.push_back(make_tool_decl(
+            "add_shape",
+            "Create a mathematically exact geometric embroidery shape, or replace an existing element's shape in-place via replace_id. Prefer add_shape over add_path for standard shapes.",
+            std::move(props), {"shape"}));
+    }
+
+    decls.push_back(make_tool_decl("undo", "Undo the last embroidery edit transaction.", json::Value::object()));
+    decls.push_back(make_tool_decl("redo", "Redo the last undone edit transaction.", json::Value::object()));
+
+    return decls;
+}
+
+std::string EmbroideryAPI::gemini_function_declarations_json() {
+    return json::stringify(gemini_function_declarations());
+}
+
+} // namespace eatstitch

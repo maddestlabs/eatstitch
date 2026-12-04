@@ -68,6 +68,10 @@ struct EmbroideryElement {
 
     std::vector<Polyline> subpaths; // Already transformed into physical mm
     EmbroideryParams params;
+
+    // Affine transforms [a, b, c, d, e, f] captured during DOM walk for exact mm-space edits
+    float parent_xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    float local_xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
 struct SvgLoadResult {
@@ -85,6 +89,32 @@ public:
     SvgLoadResult load_from_memory(const char* xml_data, size_t size);
     SvgLoadResult load_from_file(const std::string& path);
 
+    // Initializes a clean blank Ink/Stitch-compatible SVG canvas (in mm) for creating designs from scratch.
+    void init_blank(float w_mm = 100.0f, float h_mm = 100.0f, const std::string& doc_name = "Untitled");
+
+    // Initializes a multi-color Ink/Stitch-compatible demo badge SVG (navy circle, gold star, white ring)
+    // so the app starts with a fully editable vector embroidery document.
+    void init_demo_design();
+
+    // Re-extracts `elements` from the current in-memory pugixml DOM.
+    void rebuild_elements_from_dom();
+
+    // Geometry mutations in physical millimeters (preserving Inkscape layers & inkstitch:* metadata):
+    bool add_path_mm(const std::string& desired_id,
+                     const std::string& svg_d_mm,
+                     ElementKind kind,
+                     ColorRGB color,
+                     const EmbroideryParams& params,
+                     std::string& out_id);
+    bool replace_element_path_mm(const std::string& id, const std::string& svg_d_mm);
+    size_t delete_elements_by_ids(const std::vector<std::string>& ids);
+    size_t transform_elements_mm(const std::vector<std::string>& ids,
+                                 float dx_mm,
+                                 float dy_mm,
+                                 float scale_x,
+                                 float scale_y,
+                                 float rotate_deg);
+
     // Writes updated global/per-element inkstitch:* parameters back to the preserved pugixml DOM
     // without stripping any Inkscape metadata, guides, or layers.
     void sync_params_to_dom();
@@ -93,6 +123,7 @@ public:
 
 private:
     pugi::xml_document dom_;
+    float root_xform_[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
 } // namespace eatstitch

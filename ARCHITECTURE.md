@@ -7,12 +7,13 @@ This document defines the modular C++20 / WebAssembly architecture for **Eatstit
 ## 1. Architectural Overview
 
 ```text
-  [ Ink/Stitch .svg / .pes ]
-              │
-              ▼
-  ┌─────────────────────────┐
-  │  1. SVG DOM & Extractor │  pugixml DOM + exact mm transforms + inkstitch:* attrs
-  └───────────┬─────────────┘
+  [ Ink/Stitch .svg / .pes ]          [ Gemini Chat (Function Calling + Vision) ]
+              │                                          │
+              ▼                                          ▼
+  ┌─────────────────────────┐          ┌─────────────────────────────────┐
+  │  1. SVG DOM & Extractor │◄────────►│  Headless EmbroideryAPI (Undo)  │
+  │  pugixml + inkstitch:*  │          │  Query / Mutate / Clipper2 Ops  │
+  └───────────┬─────────────┘          └─────────────────────────────────┘
               │  EmbroideryDocument (layers, elements, commands, params)
               ▼
   ┌─────────────────────────┐
@@ -84,8 +85,12 @@ All stitch generators operate deterministically in physical millimeters and outp
   - Stitch Sequence / Layer drawer for reordering, hiding, and recoloring thread blocks.
   - Bottom stitch-simulator transport bar and one-tap `.pes` / `.svg` export.
 
-### 2.7 Eatscript Integration (`include/eatstitch/eatscript/`) *(Phase 3)*
-- Optional embedded **Eatscript** VM from Eatsbits/SolEngine for procedural/parametric embroidery: scripted borders, stippling, quilted fills, algorithmic lace, and shareable `.eats` embroidery generators.
+### 2.7 Headless EmbroideryAPI & Gemini Copilot (`include/eatstitch/api/`, `include/eatstitch/ai/`)
+- Replaces a heavy Inkscape-style vector UI and avoids embedding a scripting VM by exposing all mission-critical embroidery operations through a **single, undo-tracked, JSON-serializable C++ `EmbroideryAPI`**.
+- **Gemini Function Calling + Vision:** The chat drawer sends conversation context, compact `DocumentSummary` metrics, an optional downscaled canvas PNG snapshot, and schema-enforced `functionDeclarations` to the Gemini API (BYOK).
+- **Atomic AI Turns:** All tool calls in a Gemini turn execute inside one undo transaction over the `pugixml` DOM, immediately re-stitching and returning updated stitch/jump/hoop diagnostics so Gemini can self-correct.
+- **Async Platform Transport:** Single-threaded async JS `fetch()` bridge on WebGL2/iPad Safari (zero `SharedArrayBuffer`) and native async HTTP (`WinHttp`) on desktop.
+- See [docs/GEMINI_COPILOT.md](docs/GEMINI_COPILOT.md) for the full tool surface and turn lifecycle.
 
 ---
 

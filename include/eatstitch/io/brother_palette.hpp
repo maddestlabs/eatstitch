@@ -3,6 +3,7 @@
 #include "eatstitch/stitch/stitch_plan.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace eatstitch {
 
@@ -22,5 +23,8 @@ const char* brother_palette_name(uint8_t pec_index);
 // Maps an arbitrary RGB color to the closest Brother PEC palette index (1..64)
 // using perceptual CIE Lab (Delta-E) distance.
 uint8_t nearest_brother_palette_index(ColorRGB rgb);
+
+// Looks up a Brother thread entry by name or catalog code (case-insensitive; e.g. "Red", "800", "Brother 800 Red").
+bool find_brother_thread(const std::string& query, BrotherThreadEntry& out_entry);
 
 } // namespace eatstitch

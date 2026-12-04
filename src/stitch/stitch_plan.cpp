@@ -125,7 +125,7 @@ StitchPlan StitchPlan::create_demo_design() {
     // Block 2: Satin column circular border (Harvest Gold)
     {
         ColorBlock blk;
-        blk.brother_index = 14; // Harvest Gold
+        blk.brother_index = 58; // Harvest Gold
         blk.color = brother_palette_color(blk.brother_index);
         blk.thread_name = brother_palette_name(blk.brother_index);
 
@@ -146,14 +146,19 @@ StitchPlan StitchPlan::create_demo_design() {
     }
 
     // Block 3: Satin 5-point star centerpiece (Crimson / Carmine)
+    // Routed like Ink/Stitch Satin Auto-Route: center-walk underlay out to each tip,
+    // then satin-stitch back inward to the center hub -> zero jumps and zero stray lines!
     {
         ColorBlock blk;
-        blk.brother_index = 12; // Carmine
+        blk.brother_index = 48; // Carmine
         blk.color = brother_palette_color(blk.brother_index);
         blk.thread_name = brother_palette_name(blk.brother_index);
 
         const float r_tip = 24.0f;
         const float r_mid = 10.0f;
+        blk.stitches.push_back({0.0f, 0.0f, StitchOp::Jump});
+        blk.stitches.push_back({0.0f, 0.0f, StitchOp::Stitch});
+
         for (int arm = 0; arm < 5; ++arm) {
             float a_tip = -kPi * 0.5f + arm * (2.0f * kPi / 5.0f);
             float a_left = a_tip - (kPi / 5.0f);
@@ -166,23 +171,23 @@ StitchPlan StitchPlan::create_demo_design() {
             float rx = r_mid * std::cos(a_right);
             float ry = r_mid * std::sin(a_right);
 
+            // 1. Center-walk underlay from hub (0,0) out to tip (buried under satin)
+            const int walk_steps = 8;
+            for (int w = 1; w <= walk_steps; ++w) {
+                float u = static_cast<float>(w) / static_cast<float>(walk_steps);
+                blk.stitches.push_back({tx * u, ty * u, StitchOp::Stitch});
+            }
+
+            // 2. Satin stitches from tip back inward to the base valleys, ending at hub
             const int zig_steps = 46;
             for (int i = 0; i <= zig_steps; ++i) {
-                float u = static_cast<float>(i) / static_cast<float>(zig_steps);
-                float x = 0.0f;
-                float y = 0.0f;
-                if (i % 2 == 0) {
-                    x = lx + (tx - lx) * u;
-                    y = ly + (ty - ly) * u;
-                } else {
-                    x = rx + (tx - rx) * u;
-                    y = ry + (ty - ry) * u;
-                }
-                if (i == 0 && arm == 0) {
-                    blk.stitches.push_back({x, y, StitchOp::Jump});
-                }
+                float u = 1.0f - static_cast<float>(i) / static_cast<float>(zig_steps);
+                float x = (i % 2 == 0) ? (lx + (tx - lx) * u) : (rx + (tx - rx) * u);
+                float y = (i % 2 == 0) ? (ly + (ty - ly) * u) : (ry + (ty - ry) * u);
                 blk.stitches.push_back({x, y, StitchOp::Stitch});
             }
+            // Short hidden step back to hub (covered by adjacent arms)
+            blk.stitches.push_back({0.0f, 0.0f, StitchOp::Stitch});
         }
         plan.blocks.push_back(std::move(blk));
     }

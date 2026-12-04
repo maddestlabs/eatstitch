@@ -1,4 +1,5 @@
 #include "eatstitch/svg/svg_document.hpp"
+#include "eatstitch/geom/stroke_font.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -44,6 +45,42 @@ struct Mat2D {
         float sx = std::hypot(a, b);
         float sy = std::hypot(c, d);
         return 0.5f * (sx + sy);
+    }
+
+    Mat2D inverse() const {
+        float det = a * d - b * c;
+        if (std::fabs(det) < 1e-12f) return Mat2D{};
+        float inv_det = 1.0f / det;
+        Mat2D r;
+        r.a = d * inv_det;
+        r.b = -b * inv_det;
+        r.c = -c * inv_det;
+        r.d = a * inv_det;
+        r.e = (c * f - d * e) * inv_det;
+        r.f = (b * e - a * f) * inv_det;
+        return r;
+    }
+
+    static Mat2D from_array(const float m[6]) {
+        Mat2D r;
+        r.a = m[0]; r.b = m[1]; r.c = m[2]; r.d = m[3]; r.e = m[4]; r.f = m[5];
+        return r;
+    }
+
+    void to_array(float out[6]) const {
+        out[0] = a; out[1] = b; out[2] = c; out[3] = d; out[4] = e; out[5] = f;
+    }
+
+    bool is_identity() const {
+        return std::fabs(a - 1.0f) < 1e-4f && std::fabs(b) < 1e-4f &&
+               std::fabs(c) < 1e-4f && std::fabs(d - 1.0f) < 1e-4f &&
+               std::fabs(e) < 1e-4f && std::fabs(f) < 1e-4f;
+    }
+
+    std::string to_svg_matrix() const {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "matrix(%.6g %.6g %.6g %.6g %.6g %.6g)", a, b, c, d, e, f);
+        return std::string(buf);
     }
 };
 
@@ -710,8 +747,14 @@ void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleSt
 
             EmbroideryElement elem;
             elem.id = child.attribute("id").value();
+            if (elem.id.empty()) {
+                elem.id = "elem_" + std::to_string(out_elements.size() + 1);
+                child.append_attribute("id") = elem.id.c_str();
+            }
             elem.layer_name = current_layer;
             elem.xml_node = child;
+            parent_xform.to_array(elem.parent_xform);
+            local_xform.to_array(elem.local_xform);
             elem.has_fill = st.has_fill;
             elem.has_stroke = st.has_stroke;
             elem.fill_even_odd = st.fill_even_odd;
@@ -780,16 +823,274 @@ SvgLoadResult SvgDocument::load_from_memory(const char* xml_data, size_t size) {
         root_xform.a = kPxToMm;
         root_xform.d = kPxToMm;
     }
+    root_xform.to_array(root_xform_);
 
-    elements.clear();
-    StyleState root_style;
-    apply_node_style(root_style, svg);
-    walk_svg_node(svg, root_xform, root_style, "", elements);
+    rebuild_elements_from_dom();
 
     if (elements.empty()) {
         return {false, "SVG loaded but no stitchable vector elements were found."};
     }
     return {true, ""};
+}
+
+void SvgDocument::rebuild_elements_from_dom() {
+    pugi::xml_node svg = dom_.child("svg");
+    elements.clear();
+    if (!svg) return;
+    Mat2D root_xform = Mat2D::from_array(root_xform_);
+    StyleState root_style;
+    apply_node_style(root_style, svg);
+    walk_svg_node(svg, root_xform, root_style, "", elements);
+}
+
+void SvgDocument::init_blank(float w_mm, float h_mm, const std::string& doc_name) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+        "xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\" "
+        "xmlns:inkstitch=\"http://inkstitch.org/namespace\" "
+        "width=\"%.3gmm\" height=\"%.3gmm\" viewBox=\"0 0 %.3g %.3g\">\n"
+        "  <g id=\"layer1\" inkscape:groupmode=\"layer\" inkscape:label=\"Layer 1\"/>\n"
+        "</svg>\n",
+        w_mm, h_mm, w_mm, h_mm);
+    dom_.load_string(buf, pugi::parse_default | pugi::parse_declaration);
+    name = doc_name;
+    width_mm = w_mm;
+    height_mm = h_mm;
+    Mat2D id{};
+    id.to_array(root_xform_);
+    elements.clear();
+}
+
+void SvgDocument::init_demo_design() {
+    init_blank(100.0f, 100.0f, "Eatstitch Star Badge");
+
+    EmbroideryParams badge_p;
+    badge_p.angle_deg = 45.0f;
+    badge_p.row_spacing_mm = 0.28f;
+    badge_p.fill_underlay = true;
+    std::string out_id;
+    add_path_mm("badge_circle",
+                geom::generate_shape_svg_path_mm("circle", 50.0f, 50.0f, 72.0f, 72.0f),
+                ElementKind::Fill, ColorRGB{26, 42, 118}, badge_p, out_id);
+
+    EmbroideryParams star_p;
+    star_p.angle_deg = -15.0f;
+    star_p.row_spacing_mm = 0.25f;
+    star_p.fill_underlay = true;
+    add_path_mm("star_fill",
+                geom::generate_shape_svg_path_mm("star", 50.0f, 50.0f, 56.0f, 56.0f, 5),
+                ElementKind::Fill, ColorRGB{236, 186, 48}, star_p, out_id);
+
+    EmbroideryParams ring_p;
+    ring_p.running_stitch_length_mm = 2.5f;
+    ring_p.bean_stitch_repeats = 1;
+    add_path_mm("badge_ring",
+                geom::generate_shape_svg_path_mm("circle", 50.0f, 50.0f, 78.0f, 78.0f),
+                ElementKind::RunningStitch, ColorRGB{245, 245, 245}, ring_p, out_id);
+}
+
+bool SvgDocument::add_path_mm(const std::string& desired_id,
+                              const std::string& svg_d_mm,
+                              ElementKind kind,
+                              ColorRGB color,
+                              const EmbroideryParams& params,
+                              std::string& out_id) {
+    if (svg_d_mm.empty()) return false;
+    pugi::xml_node svg = dom_.child("svg");
+    if (!svg) {
+        init_blank(100.0f, 100.0f);
+        svg = dom_.child("svg");
+    }
+    if (!svg.attribute("xmlns:inkstitch")) {
+        svg.append_attribute("xmlns:inkstitch") = "http://inkstitch.org/namespace";
+    }
+
+    // Generate unique ID
+    std::string id = desired_id;
+    auto id_exists = [&](const std::string& cand) {
+        for (const auto& el : elements) {
+            if (el.id == cand) return true;
+        }
+        return false;
+    };
+    if (id.empty() || id_exists(id)) {
+        int n = static_cast<int>(elements.size()) + 1;
+        std::string base = id.empty() ? "path" : id;
+        do {
+            id = base + "_" + std::to_string(n++);
+        } while (id_exists(id));
+    }
+
+    pugi::xml_node node = svg.append_child("path");
+    node.append_attribute("id") = id.c_str();
+    node.append_attribute("d") = svg_d_mm.c_str();
+
+    // Map mm path coordinates into the SVG root's user coordinate system
+    Mat2D inv_root = Mat2D::from_array(root_xform_).inverse();
+    if (!inv_root.is_identity()) {
+        node.append_attribute("transform") = inv_root.to_svg_matrix().c_str();
+    }
+
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "#%02x%02x%02x", color.r, color.g, color.b);
+    if (kind == ElementKind::Fill) {
+        std::string style = std::string("fill:") + hex + ";stroke:none";
+        node.append_attribute("style") = style.c_str();
+    } else {
+        std::string style = std::string("fill:none;stroke:") + hex + ";stroke-width:0.4";
+        node.append_attribute("style") = style.c_str();
+        if (kind == ElementKind::SatinColumn) {
+            node.append_attribute("inkstitch:satin_column") = "true";
+        }
+    }
+
+    rebuild_elements_from_dom();
+    for (auto& el : elements) {
+        if (el.id == id) {
+            el.kind = kind;
+            el.params = params;
+            el.params.satin_column = (kind == ElementKind::SatinColumn);
+            sync_params_to_dom();
+            out_id = id;
+            return true;
+        }
+    }
+    // Path had no valid stitchable geometry; remove the node
+    svg.remove_child(node);
+    rebuild_elements_from_dom();
+    return false;
+}
+
+bool SvgDocument::replace_element_path_mm(const std::string& id, const std::string& svg_d_mm) {
+    if (id.empty() || svg_d_mm.empty()) return false;
+    sync_params_to_dom();
+
+    for (const auto& el : elements) {
+        if (el.id != id || !el.xml_node) continue;
+        pugi::xml_node old_node = el.xml_node;
+        pugi::xml_node parent = old_node.parent();
+        if (!parent) return false;
+
+        // Insert a new <path> right after old_node, copying all non-geometry attributes (id, style, inkstitch:*, etc.)
+        pugi::xml_node new_node = parent.insert_child_after("path", old_node);
+        for (pugi::xml_attribute attr : old_node.attributes()) {
+            std::string aname = attr.name();
+            if (aname == "d" || aname == "points" || aname == "x" || aname == "y" ||
+                aname == "width" || aname == "height" || aname == "rx" || aname == "ry" ||
+                aname == "cx" || aname == "cy" || aname == "r" ||
+                aname == "x1" || aname == "y1" || aname == "x2" || aname == "y2" ||
+                aname == "transform" || aname == "sodipodi:type" ||
+                aname.rfind("sodipodi:", 0) == 0) {
+                continue;
+            }
+            new_node.append_attribute(attr.name()) = attr.value();
+        }
+        new_node.append_attribute("d") = svg_d_mm.c_str();
+
+        // Map mm coordinates into parent's local coordinate system so geometry lands at exact mm coords
+        Mat2D inv_parent = Mat2D::from_array(el.parent_xform).inverse();
+        if (!inv_parent.is_identity()) {
+            new_node.append_attribute("transform") = inv_parent.to_svg_matrix().c_str();
+        }
+
+        parent.remove_child(old_node);
+        rebuild_elements_from_dom();
+        for (const auto& check : elements) {
+            if (check.id == id) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+size_t SvgDocument::delete_elements_by_ids(const std::vector<std::string>& ids) {
+    if (ids.empty()) return 0;
+    size_t deleted = 0;
+    for (const auto& el : elements) {
+        if (!el.xml_node) continue;
+        if (std::find(ids.begin(), ids.end(), el.id) != ids.end()) {
+            pugi::xml_node parent = el.xml_node.parent();
+            if (parent) {
+                parent.remove_child(el.xml_node);
+                ++deleted;
+            }
+        }
+    }
+    if (deleted > 0) {
+        rebuild_elements_from_dom();
+    }
+    return deleted;
+}
+
+size_t SvgDocument::transform_elements_mm(const std::vector<std::string>& ids,
+                                          float dx_mm,
+                                          float dy_mm,
+                                          float scale_x,
+                                          float scale_y,
+                                          float rotate_deg) {
+    if (ids.empty()) return 0;
+
+    // Compute combined bounding box center in mm across all target elements
+    float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+    bool has_bounds = false;
+    std::vector<size_t> targets;
+    for (size_t i = 0; i < elements.size(); ++i) {
+        if (std::find(ids.begin(), ids.end(), elements[i].id) == ids.end()) continue;
+        targets.push_back(i);
+        for (const auto& sp : elements[i].subpaths) {
+            for (const auto& pt : sp.points) {
+                if (!has_bounds) {
+                    min_x = max_x = pt.x;
+                    min_y = max_y = pt.y;
+                    has_bounds = true;
+                } else {
+                    min_x = std::min(min_x, pt.x);
+                    max_x = std::max(max_x, pt.x);
+                    min_y = std::min(min_y, pt.y);
+                    max_y = std::max(max_y, pt.y);
+                }
+            }
+        }
+    }
+    if (targets.empty() || !has_bounds) return 0;
+
+    float cx = 0.5f * (min_x + max_x);
+    float cy = 0.5f * (min_y + max_y);
+
+    // M_delta_mm = T(cx + dx, cy + dy) * R(rotate_deg) * S(scale_x, scale_y) * T(-cx, -cy)
+    float rad = rotate_deg * (kPi / 180.0f);
+    float cs = std::cos(rad);
+    float sn = std::sin(rad);
+
+    Mat2D t_neg; t_neg.e = -cx; t_neg.f = -cy;
+    Mat2D s_mat; s_mat.a = scale_x; s_mat.d = scale_y;
+    Mat2D r_mat; r_mat.a = cs; r_mat.b = sn; r_mat.c = -sn; r_mat.d = cs;
+    Mat2D t_pos; t_pos.e = cx + dx_mm; t_pos.f = cy + dy_mm;
+
+    Mat2D m_delta = Mat2D::multiply(t_pos, Mat2D::multiply(r_mat, Mat2D::multiply(s_mat, t_neg)));
+
+    size_t changed = 0;
+    for (size_t idx : targets) {
+        auto& el = elements[idx];
+        if (!el.xml_node) continue;
+        Mat2D m_parent = Mat2D::from_array(el.parent_xform);
+        Mat2D m_local = Mat2D::from_array(el.local_xform);
+        Mat2D m_new_local = Mat2D::multiply(
+            m_parent.inverse(),
+            Mat2D::multiply(m_delta, Mat2D::multiply(m_parent, m_local)));
+
+        auto attr = el.xml_node.attribute("transform");
+        if (!attr) attr = el.xml_node.append_attribute("transform");
+        attr.set_value(m_new_local.to_svg_matrix().c_str());
+        ++changed;
+    }
+
+    if (changed > 0) {
+        rebuild_elements_from_dom();
+    }
+    return changed;
 }
 
 SvgLoadResult SvgDocument::load_from_file(const std::string& path) {
@@ -818,10 +1119,53 @@ void SvgDocument::sync_params_to_dom() {
         if (!a) a = n.append_attribute(attr_name);
         a.set_value(buf);
     };
+    auto set_i = [](pugi::xml_node n, const char* attr_name, int val) {
+        auto a = n.attribute(attr_name);
+        if (!a) a = n.append_attribute(attr_name);
+        a.set_value(val);
+    };
     auto set_b = [](pugi::xml_node n, const char* attr_name, bool val) {
         auto a = n.attribute(attr_name);
         if (!a) a = n.append_attribute(attr_name);
         a.set_value(val ? "true" : "false");
+    };
+    auto to_hex = [](ColorRGB c) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+        return std::string(buf);
+    };
+    auto set_style_prop = [](pugi::xml_node n, const std::string& prop, const std::string& val) {
+        std::string style_str = n.attribute("style").value();
+        std::vector<std::pair<std::string, std::string>> entries;
+        bool updated = false;
+        size_t pos = 0;
+        while (pos < style_str.size()) {
+            size_t semi = style_str.find(';', pos);
+            if (semi == std::string::npos) semi = style_str.size();
+            std::string item = trim(style_str.substr(pos, semi - pos));
+            pos = semi + 1;
+            if (item.empty()) continue;
+            size_t colon = item.find(':');
+            if (colon == std::string::npos) continue;
+            std::string k = to_lower(trim(item.substr(0, colon)));
+            std::string v = trim(item.substr(colon + 1));
+            if (k == prop) {
+                v = val;
+                updated = true;
+            }
+            entries.emplace_back(std::move(k), std::move(v));
+        }
+        if (!updated) {
+            entries.emplace_back(prop, val);
+        }
+        std::ostringstream oss;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) oss << ';';
+            oss << entries[i].first << ':' << entries[i].second;
+        }
+        auto a = n.attribute("style");
+        if (!a) a = n.append_attribute("style");
+        a.set_value(oss.str().c_str());
     };
 
     for (const auto& el : elements) {
@@ -830,7 +1174,39 @@ void SvgDocument::sync_params_to_dom() {
             set_f(el.xml_node, "inkstitch:angle", el.params.angle_deg);
             set_f(el.xml_node, "inkstitch:row_spacing_mm", el.params.row_spacing_mm);
             set_f(el.xml_node, "inkstitch:max_stitch_length_mm", el.params.max_stitch_length_mm);
+            set_i(el.xml_node, "inkstitch:stagger", el.params.stagger);
+            if (el.params.expand_mm != 0.0f || el.xml_node.attribute("inkstitch:expand_mm")) {
+                set_f(el.xml_node, "inkstitch:expand_mm", el.params.expand_mm);
+            }
             set_b(el.xml_node, "inkstitch:fill_underlay", el.params.fill_underlay);
+            set_f(el.xml_node, "inkstitch:fill_underlay_row_spacing_mm", el.params.fill_underlay_row_spacing_mm);
+            set_f(el.xml_node, "inkstitch:fill_underlay_inset_mm", el.params.fill_underlay_inset_mm);
+            if (el.xml_node.attribute("inkstitch:satin_column")) {
+                set_b(el.xml_node, "inkstitch:satin_column", false);
+            }
+            if (el.has_fill) {
+                set_style_prop(el.xml_node, "fill", to_hex(el.fill_color));
+            }
+        } else if (el.kind == ElementKind::SatinColumn) {
+            set_b(el.xml_node, "inkstitch:satin_column", true);
+            set_f(el.xml_node, "inkstitch:zigzag_spacing_mm", el.params.zigzag_spacing_mm);
+            set_f(el.xml_node, "inkstitch:pull_compensation_mm", el.params.pull_compensation_mm);
+            set_style_prop(el.xml_node, "stroke", to_hex(el.has_stroke ? el.stroke_color : el.fill_color));
+        } else if (el.kind == ElementKind::RunningStitch) {
+            set_f(el.xml_node, "inkstitch:running_stitch_length_mm", el.params.running_stitch_length_mm);
+            if (el.params.bean_stitch_repeats > 0 || el.xml_node.attribute("inkstitch:bean_stitch_repeats")) {
+                set_i(el.xml_node, "inkstitch:bean_stitch_repeats", el.params.bean_stitch_repeats);
+            }
+            if (el.xml_node.attribute("inkstitch:satin_column")) {
+                set_b(el.xml_node, "inkstitch:satin_column", false);
+            }
+            set_style_prop(el.xml_node, "stroke", to_hex(el.has_stroke ? el.stroke_color : el.fill_color));
+        }
+        if (el.params.ties != 0 || el.xml_node.attribute("inkstitch:ties")) {
+            set_i(el.xml_node, "inkstitch:ties", el.params.ties);
+        }
+        if (el.params.trim_after || el.xml_node.attribute("inkstitch:trim_after")) {
+            set_b(el.xml_node, "inkstitch:trim_after", el.params.trim_after);
         }
     }
 }

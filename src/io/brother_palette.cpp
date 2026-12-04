@@ -1,5 +1,7 @@
 #include "eatstitch/io/brother_palette.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -137,6 +139,44 @@ uint8_t nearest_brother_palette_index(ColorRGB rgb) {
         }
     }
     return best_idx;
+}
+
+bool find_brother_thread(const std::string& query, BrotherThreadEntry& out_entry) {
+    auto norm = [](std::string s) {
+        std::string r;
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) r.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return r;
+    };
+
+    std::string q = norm(query);
+    if (q.empty()) return false;
+    // Strip optional "brother" prefix
+    if (q.rfind("brother", 0) == 0 && q.size() > 7) {
+        q = q.substr(7);
+    }
+
+    // 1. Exact match on name or catalog code
+    for (int i = 0; i < 61; ++i) {
+        std::string n = norm(kBrotherPalette[i].name);
+        std::string code = norm(kBrotherPalette[i].catalog_code);
+        if (q == n || q == code || q == (code + n) || q == (n + code)) {
+            out_entry = kBrotherPalette[i];
+            return true;
+        }
+    }
+    // 2. Substring match on name or catalog code
+    for (int i = 0; i < 61; ++i) {
+        std::string n = norm(kBrotherPalette[i].name);
+        std::string code = norm(kBrotherPalette[i].catalog_code);
+        if ((!n.empty() && (q.find(n) != std::string::npos || n.find(q) != std::string::npos)) ||
+            (!code.empty() && code != "000" && q.find(code) != std::string::npos)) {
+            out_entry = kBrotherPalette[i];
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace eatstitch

@@ -59,6 +59,91 @@
         }
         input[type="range"] { flex: 1; height: 24px; accent-color: #60a5fa; }
         input[type="file"] { display: none; }
+        button.btn-accent {
+            background: linear-gradient(135deg, #2563eb, #4f46e5);
+            border-color: rgba(147, 197, 253, 0.45); color: #fff; font-weight: 600;
+        }
+        button:disabled { opacity: 0.42; cursor: not-allowed; }
+        .key-dot {
+            display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+            background: #f59e0b; margin-right: 5px; vertical-align: middle;
+        }
+        .key-dot.ready { background: #22c55e; }
+        .chat-drawer {
+            position: fixed; top: 68px; right: 12px;
+            bottom: calc(max(12px, env(safe-area-inset-bottom, 12px)) + 58px);
+            width: min(380px, calc(100vw - 24px));
+            display: none; flex-direction: column;
+            border-radius: 14px; overflow: hidden;
+            background: rgba(17, 21, 28, 0.94); backdrop-filter: blur(14px);
+            border: 1px solid rgba(147, 197, 253, 0.24);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+            z-index: 20;
+        }
+        .chat-drawer.open { display: flex; }
+        .chat-header {
+            display: flex; align-items: center; gap: 6px; padding: 10px 12px;
+            background: rgba(30, 38, 50, 0.85); border-bottom: 1px solid rgba(255,255,255,0.1);
+        }
+        .chat-title { font-weight: 700; font-size: 13px; color: #93c5fd; margin-right: auto; }
+        .chat-header button { padding: 4px 8px; font-size: 12px; }
+        .chat-settings {
+            display: none; flex-direction: column; gap: 8px; padding: 10px 12px;
+            background: rgba(24, 30, 40, 0.96); border-bottom: 1px solid rgba(255,255,255,0.1);
+            font-size: 12px;
+        }
+        .chat-settings.open { display: flex; }
+        .chat-settings input[type="password"], .chat-settings input[type="text"], .chat-settings select {
+            width: 100%; background: #0f131a; color: #e6edf5;
+            border: 1px solid rgba(255,255,255,0.18); border-radius: 7px;
+            padding: 7px 9px; font-size: 13px; -webkit-user-select: text; user-select: text;
+        }
+        .chat-settings .row { display: flex; gap: 6px; align-items: center; }
+        .chat-chips {
+            display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
+            border-bottom: 1px solid rgba(255,255,255,0.07);
+        }
+        .chat-chip {
+            background: #1e2634; color: #cbd5e1; border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 999px; padding: 4px 9px; font-size: 11px; cursor: pointer;
+        }
+        .chat-messages {
+            flex: 1; overflow-y: auto; padding: 10px 12px;
+            display: flex; flex-direction: column; gap: 8px;
+            -webkit-overflow-scrolling: touch; touch-action: pan-y;
+            -webkit-user-select: text; user-select: text;
+        }
+        .chat-msg {
+            max-width: 92%; padding: 8px 11px; border-radius: 10px;
+            font-size: 13px; line-height: 1.42; white-space: pre-wrap; word-break: break-word;
+        }
+        .chat-msg.user {
+            align-self: flex-end; background: #2563eb; color: #fff;
+            border-bottom-right-radius: 3px;
+        }
+        .chat-msg.assistant {
+            align-self: flex-start; background: #202734; color: #e6edf5;
+            border: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 3px;
+        }
+        .chat-msg.error {
+            align-self: stretch; background: rgba(185, 28, 28, 0.24); color: #fecaca;
+            border: 1px solid rgba(248, 113, 113, 0.35); font-size: 12px;
+        }
+        .chat-tool {
+            align-self: flex-start; font-size: 11px; color: #93c5fd;
+            background: rgba(37, 99, 235, 0.14); border: 1px solid rgba(147, 197, 253, 0.25);
+            border-radius: 8px; padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .chat-input-bar {
+            display: flex; gap: 6px; padding: 9px 10px;
+            background: rgba(24, 30, 40, 0.92); border-top: 1px solid rgba(255,255,255,0.1);
+        }
+        .chat-input-bar textarea {
+            flex: 1; resize: none; height: 38px; max-height: 96px;
+            background: #0f131a; color: #e6edf5; border: 1px solid rgba(255,255,255,0.18);
+            border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+            -webkit-user-select: text; user-select: text;
+        }
     </style>
 </head>
 <body>
@@ -76,7 +161,10 @@
         </select>
         <button id="btn-export-pes">Export .pes</button>
         <button id="btn-save-svg" style="display:none;">Save .svg</button>
+        <button id="btn-jumps">Jumps: On</button>
         <button id="btn-reset">Reset View</button>
+        <button id="btn-undo" disabled>Undo</button>
+        <button id="btn-chat" class="btn-accent"><span id="chat-key-dot" class="key-dot"></span>Gemini Chat</button>
         <div class="stats">
             <span id="stat-text">Loading...</span>
             <span id="hoop-warn" class="badge-warn">OUT OF HOOP</span>
@@ -103,6 +191,51 @@
         </label>
     </div>
 
+    <div id="chat-drawer" class="chat-drawer" aria-label="Gemini Embroidery Copilot">
+        <div class="chat-header">
+            <span class="chat-title">✦ Gemini Embroidery Copilot</span>
+            <button id="btn-chat-settings" title="API Key & Model Settings">⚙</button>
+            <button id="btn-chat-clear" title="Clear Chat">Clear</button>
+            <button id="btn-chat-close" title="Close">✕</button>
+        </div>
+        <div id="chat-settings" class="chat-settings">
+            <div style="color:#cbd5e1;">Gemini API Key (saved locally in this browser):</div>
+            <input id="inp-gemini-key" type="password" placeholder="AIza..." autocomplete="off">
+            <div class="row">
+                <select id="sel-gemini-model" style="flex:1;">
+                    <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                    <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                    <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+                    <option value="gemini-3-pro-preview">gemini-3-pro-preview</option>
+                    <option value="__custom__">Custom model ID...</option>
+                </select>
+                <button id="btn-refresh-models" title="Fetch available models from your Gemini API key">↻</button>
+            </div>
+            <input id="inp-gemini-model-custom" type="text" placeholder="Enter custom model ID (e.g. gemini-3-pro-preview)" autocomplete="off" style="display:none;">
+            <div class="row">
+                <button id="btn-save-key" class="btn-accent" style="flex:1;">Save Key &amp; Model</button>
+                <button id="btn-clear-key">Clear Key</button>
+            </div>
+            <label class="param-check" style="font-size:12px;">
+                <input id="chk-gemini-vision" type="checkbox">
+                <span>Attach stitch preview snapshot (Vision)</span>
+            </label>
+        </div>
+        <div class="chat-chips">
+            <button class="chat-chip" data-prompt="Diagnose this embroidery design for hoop fit, jump stitches, and density issues.">Diagnose</button>
+            <button class="chat-chip" data-prompt="Summarize all elements, colors, and stitch counts in this design.">Elements</button>
+            <button class="chat-chip" data-prompt="Switch to the 4x4 hoop and check if the design fits.">Check 4×4</button>
+            <button class="chat-chip" data-prompt="Make all fills slightly denser (0.22 mm row spacing) with underlay enabled.">Denser Fill</button>
+        </div>
+        <div id="chat-messages" class="chat-messages">
+            <div class="chat-msg assistant">Open an Ink/Stitch .svg or ask me to inspect, diagnose, recolor, reorder, or tune stitch density. Every AI turn can be undone in one tap.</div>
+        </div>
+        <div class="chat-input-bar">
+            <textarea id="chat-input" placeholder="Ask Gemini to edit or diagnose..." rows="1"></textarea>
+            <button id="btn-chat-send" class="btn-accent">Send</button>
+        </div>
+    </div>
+
     <div class="hud-bottom">
         <button id="btn-play">Play</button>
         <input id="sim-slider" type="range" min="0" max="1000" value="1000">
@@ -112,17 +245,21 @@
     <script>
         var Module = {
             canvas: document.getElementById('canvas'),
-            onRuntimeInitialized: function() {
+            postRun: [function() {
                 syncCanvasSize();
                 refreshStats();
-            }
+                requestAnimationFrame(syncCanvasSize);
+            }]
         };
 
         function syncCanvasSize() {
             var c = document.getElementById('canvas');
+            var rect = c.getBoundingClientRect();
+            var cssW = rect.width || window.innerWidth;
+            var cssH = rect.height || window.innerHeight;
             var dpr = Math.min(window.devicePixelRatio || 1, 2);
-            var w = Math.max(1, Math.floor(window.innerWidth * dpr));
-            var h = Math.max(1, Math.floor(window.innerHeight * dpr));
+            var w = Math.max(1, Math.floor(cssW * dpr));
+            var h = Math.max(1, Math.floor(cssH * dpr));
             c.width = w;
             c.height = h;
             if (Module._eatstitch_on_web_resize) {
@@ -130,6 +267,13 @@
             }
         }
         window.addEventListener('resize', syncCanvasSize);
+        window.addEventListener('orientationchange', function() {
+            requestAnimationFrame(syncCanvasSize);
+            setTimeout(syncCanvasSize, 100);
+        });
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', syncCanvasSize);
+        }
 
         function refreshStats() {
             if (!Module._eatstitch_get_stitch_count) return;
@@ -144,8 +288,11 @@
             }
             document.getElementById('stat-text').textContent = st + ' stitches · ' + col + ' colors · ' + w + '×' + h + ' mm';
             document.getElementById('hoop-warn').style.display = oob ? 'inline-block' : 'none';
-            document.getElementById('params-panel').style.display = hasSvg ? 'flex' : 'none';
+            var chatOpen = document.getElementById('chat-drawer').classList.contains('open');
+            document.getElementById('params-panel').style.display = (hasSvg && !chatOpen) ? 'flex' : 'none';
             document.getElementById('btn-save-svg').style.display = hasSvg ? 'inline-block' : 'none';
+            var canUndo = Module._eatstitch_api_can_undo ? Module._eatstitch_api_can_undo() : 0;
+            document.getElementById('btn-undo').disabled = !canUndo;
         }
 
         function loadFileObject(f) {
@@ -205,6 +352,13 @@
 
         document.getElementById('btn-reset').addEventListener('click', function() {
             if (Module._eatstitch_reset_camera) Module._eatstitch_reset_camera();
+        });
+
+        var showJumps = true;
+        document.getElementById('btn-jumps').addEventListener('click', function() {
+            showJumps = !showJumps;
+            this.textContent = showJumps ? 'Jumps: On' : 'Jumps: Off';
+            if (Module._eatstitch_set_show_jumps) Module._eatstitch_set_show_jumps(showJumps ? 1 : 0);
         });
 
         var playing = false;
@@ -277,6 +431,311 @@
             }, { passive: false });
             c.addEventListener('touchend', function(e) {
                 lastTouches = Array.from(e.touches);
+            });
+        })();
+
+        // Gemini Conversational Copilot (localStorage BYOK + Native Function Calling)
+        (function() {
+            var KEY_STORAGE = 'eatstitch.gemini.apiKey';
+            var MODEL_STORAGE = 'eatstitch.gemini.model';
+            var MODELS_CACHE_STORAGE = 'eatstitch.gemini.models';
+            var VISION_STORAGE = 'eatstitch.gemini.vision';
+            var DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-3-pro-preview'];
+            var SYSTEM_INSTRUCTION =
+                'You are the Eatstitch embroidery copilot for an Ink/Stitch-compatible Brother machine embroidery app. ' +
+                'Always inspect the loaded design with tools (get_document_summary, diagnose_design, get_element_details) before assuming element IDs, bounds, or params. ' +
+                'All dimensions are in physical millimeters (mm). ' +
+                'ALWAYS use add_text for lettering/words (pass over_element_id to center text over an element). ' +
+                'ALWAYS prefer add_shape (with replace_id when swapping an existing shape like turning a star into a cross) for standard shapes. ' +
+                'Use add_path/replace_element_path only for custom freeform curves, transform_elements to move/scale/rotate, and delete_elements to remove items. ' +
+                'Keep responses concise and practical, focusing on stitch density, underlay, pull compensation, jump stitches, hoop fit, and Brother thread colors.';
+
+            var drawer = document.getElementById('chat-drawer');
+            var settingsEl = document.getElementById('chat-settings');
+            var messagesEl = document.getElementById('chat-messages');
+            var inputEl = document.getElementById('chat-input');
+            var sendBtn = document.getElementById('btn-chat-send');
+            var keyInput = document.getElementById('inp-gemini-key');
+            var modelSel = document.getElementById('sel-gemini-model');
+            var customModelInput = document.getElementById('inp-gemini-model-custom');
+            var visionChk = document.getElementById('chk-gemini-vision');
+            var keyDot = document.getElementById('chat-key-dot');
+
+            var chatHistory = [];
+            var busy = false;
+
+            function populateModelSelect(modelNames, selectedModel) {
+                var seen = {};
+                var list = [];
+                (modelNames || []).forEach(function(id) {
+                    if (id && !seen[id]) { seen[id] = true; list.push(id); }
+                });
+                if (selectedModel && !seen[selectedModel]) {
+                    list.unshift(selectedModel);
+                }
+                modelSel.innerHTML = '';
+                list.forEach(function(id) {
+                    var opt = document.createElement('option');
+                    opt.value = id;
+                    opt.textContent = id;
+                    modelSel.appendChild(opt);
+                });
+                var customOpt = document.createElement('option');
+                customOpt.value = '__custom__';
+                customOpt.textContent = 'Custom model ID...';
+                modelSel.appendChild(customOpt);
+                modelSel.value = selectedModel || list[0] || 'gemini-2.5-flash';
+                customModelInput.style.display = (modelSel.value === '__custom__') ? 'block' : 'none';
+            }
+
+            function getSelectedModel() {
+                if (modelSel.value === '__custom__') {
+                    return customModelInput.value.trim() || 'gemini-2.5-flash';
+                }
+                return modelSel.value || 'gemini-2.5-flash';
+            }
+
+            modelSel.addEventListener('change', function() {
+                customModelInput.style.display = (modelSel.value === '__custom__') ? 'block' : 'none';
+                if (modelSel.value === '__custom__') customModelInput.focus();
+            });
+
+            function loadPrefs() {
+                var key = localStorage.getItem(KEY_STORAGE) || '';
+                var model = localStorage.getItem(MODEL_STORAGE) || 'gemini-2.5-flash';
+                var vision = localStorage.getItem(VISION_STORAGE) === '1';
+                var cachedModels = DEFAULT_MODELS;
+                try {
+                    var raw = localStorage.getItem(MODELS_CACHE_STORAGE);
+                    if (raw) {
+                        var arr = JSON.parse(raw);
+                        if (Array.isArray(arr) && arr.length > 0) cachedModels = arr;
+                    }
+                } catch (e) {}
+                keyInput.value = key;
+                populateModelSelect(cachedModels, model);
+                visionChk.checked = vision;
+                keyDot.classList.toggle('ready', key.length > 0);
+                if (!key) settingsEl.classList.add('open');
+                return { key: key, model: model, vision: vision };
+            }
+            loadPrefs();
+
+            function appendMsg(cls, text) {
+                var div = document.createElement('div');
+                div.className = cls;
+                div.textContent = text;
+                messagesEl.appendChild(div);
+                messagesEl.scrollTop = messagesEl.scrollHeight;
+                return div;
+            }
+
+            document.getElementById('btn-chat').addEventListener('click', function() {
+                drawer.classList.toggle('open');
+                if (drawer.classList.contains('open') && !(localStorage.getItem(KEY_STORAGE) || '')) {
+                    settingsEl.classList.add('open');
+                }
+                refreshStats();
+            });
+            document.getElementById('btn-chat-close').addEventListener('click', function() {
+                drawer.classList.remove('open');
+                refreshStats();
+            });
+            document.getElementById('btn-chat-settings').addEventListener('click', function() {
+                settingsEl.classList.toggle('open');
+            });
+            document.getElementById('btn-chat-clear').addEventListener('click', function() {
+                chatHistory = [];
+                messagesEl.innerHTML = '';
+                appendMsg('chat-msg assistant', 'Chat cleared. Ready for your next embroidery request.');
+            });
+            document.getElementById('btn-save-key').addEventListener('click', function() {
+                var k = keyInput.value.trim();
+                var m = getSelectedModel();
+                localStorage.setItem(KEY_STORAGE, k);
+                localStorage.setItem(MODEL_STORAGE, m);
+                localStorage.setItem(VISION_STORAGE, visionChk.checked ? '1' : '0');
+                keyDot.classList.toggle('ready', k.length > 0);
+                if (k) {
+                    settingsEl.classList.remove('open');
+                    appendMsg('chat-tool', 'API key saved locally (' + m + ').');
+                }
+            });
+            document.getElementById('btn-refresh-models').addEventListener('click', async function() {
+                var k = keyInput.value.trim() || (localStorage.getItem(KEY_STORAGE) || '');
+                if (!k) {
+                    appendMsg('chat-msg error', 'Enter your Gemini API key first to fetch available models.');
+                    return;
+                }
+                var btn = this;
+                btn.disabled = true;
+                try {
+                    var r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(k));
+                    var d = await r.json();
+                    if (!r.ok) throw new Error((d && d.error && d.error.message) || ('HTTP ' + r.status));
+                    var names = (d.models || [])
+                        .filter(function(m) {
+                            return m.name && m.name.indexOf('gemini') !== -1 &&
+                                Array.isArray(m.supportedGenerationMethods) &&
+                                m.supportedGenerationMethods.indexOf('generateContent') !== -1;
+                        })
+                        .map(function(m) { return m.name.replace(/^models\//, ''); })
+                        .sort()
+                        .reverse();
+                    if (names.length > 0) {
+                        localStorage.setItem(MODELS_CACHE_STORAGE, JSON.stringify(names));
+                        populateModelSelect(names, getSelectedModel());
+                        appendMsg('chat-tool', 'Loaded ' + names.length + ' Gemini models into the dropdown.');
+                    }
+                } catch (err) {
+                    appendMsg('chat-msg error', 'Failed to list models: ' + (err && err.message ? err.message : String(err)));
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+            document.getElementById('btn-clear-key').addEventListener('click', function() {
+                localStorage.removeItem(KEY_STORAGE);
+                keyInput.value = '';
+                keyDot.classList.remove('ready');
+                appendMsg('chat-tool', 'Saved API key removed from this browser.');
+            });
+            document.getElementById('btn-undo').addEventListener('click', function() {
+                if (Module._eatstitch_api_undo && Module._eatstitch_api_undo()) {
+                    refreshStats();
+                    appendMsg('chat-tool', 'Undid last edit.');
+                }
+            });
+
+            document.querySelectorAll('.chat-chip').forEach(function(chip) {
+                chip.addEventListener('click', function() {
+                    inputEl.value = chip.getAttribute('data-prompt');
+                    sendCurrentPrompt();
+                });
+            });
+
+            function getFunctionDeclarations() {
+                if (!Module._eatstitch_api_declarations_json || !Module.UTF8ToString) return [];
+                try {
+                    return JSON.parse(Module.UTF8ToString(Module._eatstitch_api_declarations_json()));
+                } catch (e) {
+                    return [];
+                }
+            }
+
+            function captureCanvasBase64() {
+                try {
+                    var c = document.getElementById('canvas');
+                    var dataUrl = c.toDataURL('image/jpeg', 0.72);
+                    var idx = dataUrl.indexOf(',');
+                    return idx >= 0 ? dataUrl.slice(idx + 1) : null;
+                } catch (e) {
+                    return null;
+                }
+            }
+
+            async function sendCurrentPrompt() {
+                if (busy) return;
+                var text = inputEl.value.trim();
+                if (!text) return;
+
+                var prefs = loadPrefs();
+                if (!prefs.key) {
+                    settingsEl.classList.add('open');
+                    appendMsg('chat-msg error', 'Please enter and save your Gemini API key above to start chatting.');
+                    return;
+                }
+
+                inputEl.value = '';
+                appendMsg('chat-msg user', text);
+                var thinkingEl = appendMsg('chat-msg assistant', 'Thinking...');
+                busy = true;
+                sendBtn.disabled = true;
+
+                var userParts = [{ text: text }];
+                if (prefs.vision) {
+                    var b64 = captureCanvasBase64();
+                    if (b64) {
+                        userParts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
+                    }
+                }
+                chatHistory.push({ role: 'user', parts: userParts });
+                if (chatHistory.length > 24) chatHistory = chatHistory.slice(-24);
+
+                var decls = getFunctionDeclarations();
+                var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+                    encodeURIComponent(prefs.model) + ':generateContent?key=' + encodeURIComponent(prefs.key);
+
+                if (Module._eatstitch_api_begin_transaction) Module._eatstitch_api_begin_transaction();
+
+                try {
+                    var finalReply = '';
+                    for (var round = 0; round < 6; round++) {
+                        var resp = await fetch(endpoint, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                contents: chatHistory,
+                                systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+                                tools: [{ functionDeclarations: decls }],
+                                generationConfig: { temperature: 0.25 }
+                            })
+                        });
+
+                        var data = await resp.json();
+                        if (!resp.ok) {
+                            throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+                        }
+                        var cand = data.candidates && data.candidates[0];
+                        var content = cand && cand.content;
+                        var parts = (content && content.parts) || [];
+                        if (content) chatHistory.push(content);
+
+                        var fnResponses = [];
+                        var textChunks = [];
+                        for (var i = 0; i < parts.length; i++) {
+                            if (parts[i].text) textChunks.push(parts[i].text);
+                            if (parts[i].functionCall) {
+                                var fc = parts[i].functionCall;
+                                var rawRes = Module.ccall('eatstitch_api_call', 'string', ['string', 'string'],
+                                    [fc.name, JSON.stringify(fc.args || {})]);
+                                var parsedRes = {};
+                                try { parsedRes = JSON.parse(rawRes); } catch (e) { parsedRes = { raw: rawRes }; }
+                                var stInfo = parsedRes.stats ? (' · ' + parsedRes.stats.stitch_count + ' stitches') : '';
+                                appendMsg('chat-tool', '⚙ ' + fc.name + (parsedRes.ok ? ' ✓' : ' ✗') + stInfo);
+                                fnResponses.push({
+                                    functionResponse: { name: fc.name, response: parsedRes }
+                                });
+                            }
+                        }
+
+                        if (fnResponses.length === 0) {
+                            finalReply = textChunks.join('\n') || 'Done.';
+                            break;
+                        }
+                        chatHistory.push({ role: 'user', parts: fnResponses });
+                    }
+
+                    if (Module._eatstitch_api_commit_transaction) Module._eatstitch_api_commit_transaction();
+                    thinkingEl.textContent = finalReply || 'Completed embroidery updates.';
+                    refreshStats();
+                } catch (err) {
+                    if (Module._eatstitch_api_rollback_transaction) Module._eatstitch_api_rollback_transaction();
+                    thinkingEl.remove();
+                    appendMsg('chat-msg error', 'Gemini error: ' + (err && err.message ? err.message : String(err)));
+                    refreshStats();
+                } finally {
+                    busy = false;
+                    sendBtn.disabled = false;
+                    messagesEl.scrollTop = messagesEl.scrollHeight;
+                }
+            }
+
+            sendBtn.addEventListener('click', sendCurrentPrompt);
+            inputEl.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendCurrentPrompt();
+                }
             });
         })();
     </script>

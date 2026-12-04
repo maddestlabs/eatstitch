@@ -47,6 +47,7 @@ inline std::vector<StitchInstance> build_stitch_instances(const StitchPlan& plan
         float cr = static_cast<float>(blk.color.r) / 255.0f;
         float cg = static_cast<float>(blk.color.g) / 255.0f;
         float cb = static_cast<float>(blk.color.b) / 255.0f;
+        has_prev = false; // Do not draw jump threads across separate color-change spools
 
         for (const auto& st : blk.stitches) {
             if (st.op == StitchOp::Stitch) {

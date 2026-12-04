@@ -24,10 +24,10 @@
    Compiled C++20 + integer-exact geometry (`Clipper2`) replaces Python + Shapely so stitch plans update live as you tweak density, angle, underlay, or pull compensation—no slow modal preview dialogs.
 3. **Brother-First Machine Output:**  
    Rock-solid `.pes` / `.pec` export (plus `.dst`, `.jef`, `.exp`, `.vp3`) with Brother thread palette mapping, hoop bounds checking, and a clean iPadOS Files export workflow.
-4. **Embroidery-First UI (Not an Inkscape Clone):**  
-   Keep the binary and UI lean by focusing on SVG import, live stitch parameter editing, sequence ordering, realistic 3D thread simulation, and touch-friendly rail/node adjustments.
-5. **Procedural Embroidery via Eatscript (Future):**  
-   Integrate the Eatsbits/SolEngine **Eatscript** VM for parametric borders, stippling, motifs, and generative embroidery patterns.
+4. **Chat-First Editing + Lean Visual Canvas (Not an Inkscape Clone):**  
+   Keep the binary and UI lean by pairing a touch-friendly 3D stitch preview and quick inspector with a **Gemini API conversational copilot** (native Function Calling + Vision) backed by a headless C++ `EmbroideryAPI`.
+5. **Single-Transaction Undo & Diagnostic Feedback:**  
+   Every AI edit runs inside an undoable transaction over the `pugixml` DOM and immediately feeds updated stitch counts, jump counts, and hoop-bounds checks back to Gemini.
 
 ---
 
@@ -37,20 +37,22 @@
 eatstitch/
 ├── README.md                    # Project overview and goals
 ├── ARCHITECTURE.md              # Technical architecture & subsystem breakdown
-├── ROADMAP.md                   # Phased milestones (MVP -> Ink/Stitch parity -> Eatscript)
+├── ROADMAP.md                   # Phased milestones (MVP -> Ink/Stitch parity -> Gemini Copilot)
 ├── AGENTS.md                    # AI agent & build/test safety policies
 ├── .gitignore
 ├── docs/
 │   ├── INKSTITCH_COMPAT.md      # inkstitch:* SVG spec, path conventions, round-trip rules
-│   └── BROTHER_PES_WORKFLOW.md  # Brother .pes/.pec constraints & iPad transfer workflow
+│   ├── BROTHER_PES_WORKFLOW.md  # Brother .pes/.pec constraints & iPad transfer workflow
+│   └── GEMINI_COPILOT.md        # Headless EmbroideryAPI & Gemini Function Calling spec
 ├── include/eatstitch/
 │   ├── svg/                     # pugixml DOM loader, path/transform/mm-unit extractor
 │   ├── geom/                    # Clipper2 wrapper, polygon offsets, clipping, graph utils
 │   ├── stitch/                  # Running, Satin, Auto-Fill, Underlay, Pull Comp, Routing
 │   ├── io/                      # .pes/.pec, .dst, .jef, .exp, .vp3 serializers & thread tables
+│   ├── api/                     # Headless undoable EmbroideryAPI (Query/Mutate/Create)
+│   ├── ai/                      # Async Gemini REST client (Function Calling + Vision, BYOK)
 │   ├── render/                  # WebGPU / WebGL2 3D thread renderer & stitch simulator
-│   ├── ui/                      # Touch-first iPad & desktop inspector, layers, hoop canvas
-│   └── eatscript/               # Procedural embroidery scripting bridge (Phase 3)
+│   └── ui/                      # Touch-first iPad & desktop canvas, inspector, chat drawer
 ├── src/                         # Matching C++20 implementation tree
 ├── assets/
 │   ├── palettes/                # Brother, Madeira, DMC thread color tables
@@ -68,7 +70,8 @@ eatstitch/
 ## Documentation Index
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Full technical stack, dependency choices, and why we chose `pugixml` + `Clipper2` over NanoSVG / GEOS.
-- **[ROADMAP.md](ROADMAP.md)** — Scoped phases from an iPad-ready Ink/Stitch SVG→PES MVP to full parity and Eatscript.
+- **[ROADMAP.md](ROADMAP.md)** — Scoped phases from an iPad-ready Ink/Stitch SVG→PES MVP to full parity and conversational Gemini editing.
+- **[docs/GEMINI_COPILOT.md](docs/GEMINI_COPILOT.md)** — Headless `EmbroideryAPI` tool surface, undo transactions, and Gemini Function Calling + Vision architecture.
 - **[docs/INKSTITCH_COMPAT.md](docs/INKSTITCH_COMPAT.md)** — Supported `inkstitch:*` attributes, satin rail/rung conventions, and millimeter unit rules.
 - **[docs/BROTHER_PES_WORKFLOW.md](docs/BROTHER_PES_WORKFLOW.md)** — Brother `.pes`/`.pec` details, hoop sizes, and iPad-to-machine transfer flow.
 

@@ -28,9 +28,12 @@ This roadmap is scoped to deliver a **genuinely useful iPad + Brother machine ap
 - [ ] **3D Stitch Renderer & Simulator:**
   - [ ] Instanced 3D-shaded thread rendering with fabric background and hoop overlay.
   - [ ] Play/pause/scrub stitch-out simulator with stitch count, color count, and physical dimensions readout.
-- [ ] **Touch-First iPad UI:**
+- [ ] **Headless `EmbroideryAPI` & Undo Transactions:**
+  - [ ] Core inspection & mutation commands (`get_document_summary`, `diagnose_design`, `set_stitch_params`, `set_thread_color`, `transform_elements`, `fit_to_hoop`, `reorder_elements`) backed by undoable `pugixml` DOM snapshots.
+- [ ] **Touch-First iPad UI & Gemini Chat MVP:**
   - [ ] Open `.svg` / `.pes` from iPadOS Files; export `.pes` and round-trip `.svg` back to Files.
   - [ ] Live parameter inspector (density, angle, underlay, pull comp, scale) and color-block sequence reordering.
+  - [ ] Collapsible Gemini Chat drawer (BYOK, async `fetch()` on WebGL2 / `WinHttp` on desktop) wired to Phase 1 `EmbroideryAPI` tools for natural-language tweaking and diagnostics.
 
 ---
 
@@ -46,14 +49,14 @@ This roadmap is scoped to deliver a **genuinely useful iPad + Brother machine ap
 
 ---
 
-## Phase 3 — Touch-Friendly Editing & Eatscript Procedural Embroidery
-*Goal: Empower creating and modifying designs directly on iPad without needing desktop Inkscape.*
+## Phase 3 — Conversational Design Creation & Focused Touch Editing
+*Goal: Empower creating and modifying designs directly on iPad by chatting with Gemini—backed by lightweight visual confirmation and minimal direct-manipulation tools, without needing desktop Inkscape.*
 
-- [ ] **Focused Embroidery Vector Tools:**
-  - [ ] Move/scale/rotate elements with automatic stitch density preservation.
-  - [ ] Touch/Apple Pencil Bézier node editing and satin rung placement/adjustment.
-  - [ ] Simple shape & satin-rail drawing tools.
-- [ ] **Optional Raster Auto-Trace:** Lightweight Potrace-style black-and-white / quantized-color bitmap tracing to SVG paths.
-- [ ] **Eatscript Procedural Embroidery:**
-  - [ ] Embed Eatscript VM for parametric borders, stippling, sashiko/redwork, and algorithmic fills.
-  - [ ] Shareable `.eats` embroidery scripts.
+- [ ] **Full Gemini Copilot Toolset & Vision Feedback:**
+  - [ ] Geometry & creation tools (`add_shape`, `add_path`, `add_satin_column`, `add_border`, `boolean_op`, `offset_element`, `duplicate_pattern`, `add_text`, `add_command`).
+  - [ ] Multimodal canvas PNG snapshots attached to chat turns so Gemini can visually inspect stitch-out results and self-correct warnings.
+  - [ ] Prompt templates / quick actions (e.g., *"Fix jump stitches"*, *"Fit to 4×4 hoop"*, *"Add satin border"*).
+- [ ] **Minimal Direct-Manipulation Touch Tools:**
+  - [ ] Tap-to-select elements/color blocks (passing selection context directly into Gemini chat).
+  - [ ] Move/scale/rotate handles with automatic stitch density preservation, plus optional Apple Pencil satin rung/node nudge.
+- [ ] **Optional Raster Auto-Trace:** Lightweight Potrace-style black-and-white / quantized-color bitmap tracing to SVG paths (triggerable from chat or import).
