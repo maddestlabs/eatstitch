@@ -463,6 +463,12 @@ int eatstitch_api_can_redo() {
     return g_app.api.can_redo() ? 1 : 0;
 }
 
+const char* eatstitch_trace_rgba(const uint8_t* rgba, int width, int height, const char* opts_json) {
+    g_app.api_response_cache = g_app.api.trace_rgba_json(
+        rgba, width, height, opts_json ? opts_json : "{}");
+    return g_app.api_response_cache.c_str();
+}
+
 } // extern "C"
 
 int main(int argc, char** argv) {

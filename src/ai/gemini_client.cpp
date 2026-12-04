@@ -36,8 +36,22 @@ std::string GeminiClient::default_system_instruction() {
         "All dimensions are in physical millimeters (mm). "
         "ALWAYS use add_text for lettering/words (it generates crisp machine-embroiderable glyphs; pass over_element_id to center over an element). "
         "ALWAYS prefer add_shape (with replace_id when swapping an existing shape like star -> cross) for standard geometric shapes. "
+        "Use fit_to_hoop to scale/center designs into a Brother hoop, add_border for satin/bean/running patch borders, "
+        "offset_element for inset/outset contours, boolean_op for Clipper2 union/difference/intersection/xor, "
+        "and optimize_stitch_order to group color blocks and minimize jump stitches. "
         "Use add_path / replace_element_path only for custom freeform paths, transform_elements to move/scale/rotate, and delete_elements to remove items. "
         "Keep replies concise, practical, and focused on stitch quality (density, underlay, pull compensation, jump stitches, Brother hoop fit, and thread colors).";
+}
+
+std::string GeminiClient::build_embroidery_concept_prompt(const std::string& user_prompt, int max_colors) {
+    int colors = (max_colors < 2) ? 2 : (max_colors > 8 ? 8 : max_colors);
+    return
+        "Flat 2D vector enamel-pin / screenprint emblem artwork of: " + user_prompt + ". "
+        "STRICT REQUIREMENTS for clean embroidery vector tracing: "
+        "use at most " + std::to_string(colors) + " solid flat colors with sharp crisp edges; "
+        "pure solid white background (#FFFFFF) with generous margin around the centered subject; "
+        "bold simple shapes with thick clean regions (no tiny speckles, no thin hairlines); "
+        "NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless explicitly requested.";
 }
 
 GeminiClient::HttpResult GeminiClient::post_json(const std::string& url, const std::string& body) const {
@@ -258,6 +272,103 @@ ChatTurnResult GeminiClient::chat_turn(const std::string& user_message, Embroide
     result.ok = true;
     result.reply_text = "Completed embroidery tool updates.";
     return result;
+}
+
+ConceptImageResult GeminiClient::generate_concept_image(const std::string& user_prompt,
+                                                        int max_colors,
+                                                        const std::string& ref_image_base64,
+                                                        const std::string& ref_mime_type) {
+    ConceptImageResult res;
+    if (!has_api_key()) {
+        res.error = "No Gemini API key configured.";
+        return res;
+    }
+
+    const std::string img_model = settings_.image_model.empty() ? "gemini-2.5-flash-image" : settings_.image_model;
+    const std::string url = settings_.base_url + "/" + img_model + ":generateContent?key=" + settings_.api_key;
+
+    json::Value parts = json::Value::array();
+    if (!ref_image_base64.empty()) {
+        json::Value img_part = json::Value::object();
+        json::Value inline_data = json::Value::object();
+        inline_data["mimeType"] = ref_mime_type.empty() ? "image/png" : ref_mime_type;
+        inline_data["data"] = ref_image_base64;
+        img_part["inlineData"] = std::move(inline_data);
+        parts.push_back(std::move(img_part));
+    }
+
+    json::Value text_part = json::Value::object();
+    text_part["text"] = ref_image_base64.empty()
+        ? build_embroidery_concept_prompt(user_prompt, max_colors)
+        : ("Edit this flat-color embroidery concept artwork: " + user_prompt +
+           ". Keep flat solid colors (max " + std::to_string(max_colors) +
+           " colors), pure white background, bold simple shapes, no gradients, no drop shadows, no realistic thread texture.");
+    parts.push_back(std::move(text_part));
+
+    json::Value content = json::Value::object();
+    content["role"] = "user";
+    content["parts"] = std::move(parts);
+
+    json::Value contents = json::Value::array();
+    contents.push_back(std::move(content));
+
+    json::Value modalities = json::Value::array();
+    modalities.push_back("IMAGE");
+    modalities.push_back("TEXT");
+
+    json::Value gen_cfg = json::Value::object();
+    gen_cfg["responseModalities"] = std::move(modalities);
+
+    json::Value req = json::Value::object();
+    req["contents"] = std::move(contents);
+    req["generationConfig"] = std::move(gen_cfg);
+
+    HttpResult http = post_json(url, json::stringify(req));
+    if (!http.ok) {
+        auto parsed = json::parse(http.body);
+        if (parsed.ok && parsed.value.is_object() && parsed.value.contains("error")) {
+            std::string api_msg = parsed.value.get("error").get("message").as_string();
+            if (!api_msg.empty()) {
+                res.error = api_msg;
+                return res;
+            }
+        }
+        res.error = http.error.empty() ? "Nano Banana image request failed." : http.error;
+        return res;
+    }
+
+    auto parsed = json::parse(http.body);
+    if (!parsed.ok || !parsed.value.is_object()) {
+        res.error = "Invalid JSON response from Gemini image API.";
+        return res;
+    }
+
+    const auto& candidates = parsed.value.get("candidates");
+    if (!candidates.is_array() || candidates.size() == 0) {
+        res.error = "Gemini image API returned no candidates.";
+        return res;
+    }
+    const auto& out_parts = candidates.as_array()[0].get("content").get("parts");
+    if (out_parts.is_array()) {
+        for (const auto& p : out_parts.as_array()) {
+            if (p.contains("text") && p.get("text").is_string()) {
+                if (!res.caption_text.empty()) res.caption_text += "\n";
+                res.caption_text += p.get("text").as_string();
+            }
+            if (p.contains("inlineData") && p.get("inlineData").is_object()) {
+                const auto& idata = p.get("inlineData");
+                res.mime_type = idata.get("mimeType").as_string_or("image/png");
+                res.image_base64 = idata.get("data").as_string();
+            }
+        }
+    }
+
+    if (res.image_base64.empty()) {
+        res.error = res.caption_text.empty() ? "No image returned by model." : res.caption_text;
+        return res;
+    }
+    res.ok = true;
+    return res;
 }
 
 } // namespace eatstitch::ai

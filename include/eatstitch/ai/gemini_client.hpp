@@ -22,6 +22,14 @@ struct ChatTurnResult {
     std::vector<ToolCallLog> tool_calls;
 };
 
+struct ConceptImageResult {
+    bool ok = false;
+    std::string mime_type;
+    std::string image_base64;
+    std::string caption_text;
+    std::string error;
+};
+
 class GeminiClient {
 public:
     explicit GeminiClient(GeminiSettings settings = load_gemini_settings());
@@ -37,7 +45,14 @@ public:
     // All mutations within the turn are wrapped in a single undoable transaction.
     ChatTurnResult chat_turn(const std::string& user_message, EmbroideryAPI& api);
 
+    // Generates or refines flat-color embroidery concept artwork via Nano Banana (Gemini native image gen).
+    ConceptImageResult generate_concept_image(const std::string& user_prompt,
+                                              int max_colors = 5,
+                                              const std::string& ref_image_base64 = "",
+                                              const std::string& ref_mime_type = "image/png");
+
     static std::string default_system_instruction();
+    static std::string build_embroidery_concept_prompt(const std::string& user_prompt, int max_colors = 5);
 
 private:
     GeminiSettings settings_;

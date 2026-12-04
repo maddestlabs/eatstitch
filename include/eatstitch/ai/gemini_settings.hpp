@@ -7,6 +7,7 @@ namespace eatstitch::ai {
 struct GeminiSettings {
     std::string api_key;
     std::string model = "gemini-2.5-flash";
+    std::string image_model = "gemini-2.5-flash-image";
     std::string base_url = "https://generativelanguage.googleapis.com/v1beta/models";
     bool send_canvas_snapshot = false;
 

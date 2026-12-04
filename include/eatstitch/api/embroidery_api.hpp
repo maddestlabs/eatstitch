@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eatstitch/api/json.hpp"
+#include "eatstitch/geom/raster_tracer.hpp"
 #include "eatstitch/stitch/stitch_engine.hpp"
 #include "eatstitch/stitch/stitch_plan.hpp"
 #include "eatstitch/svg/svg_document.hpp"
@@ -53,6 +54,10 @@ public:
     json::Value call_tool(const std::string& name, const json::Value& args);
     std::string call_tool_json(const std::string& name, const std::string& args_json);
 
+    // Trace raw RGBA image bytes into clean embroidery SVG paths inside an undoable mutation.
+    json::Value trace_rgba(const uint8_t* rgba, int width, int height, const TraceOptions& opts);
+    std::string trace_rgba_json(const uint8_t* rgba, int width, int height, const std::string& opts_json);
+
     // Returns the Gemini REST API `functionDeclarations` array for all registered tools.
     static json::Value gemini_function_declarations();
     static std::string gemini_function_declarations_json();
@@ -86,6 +91,11 @@ private:
     json::Value tool_add_shape(const json::Value& args);
     json::Value tool_delete_elements(const json::Value& args);
     json::Value tool_transform_elements(const json::Value& args);
+    json::Value tool_fit_to_hoop(const json::Value& args);
+    json::Value tool_boolean_op(const json::Value& args);
+    json::Value tool_offset_element(const json::Value& args);
+    json::Value tool_add_border(const json::Value& args);
+    json::Value tool_optimize_stitch_order(const json::Value& args);
     json::Value tool_undo();
     json::Value tool_redo();
 

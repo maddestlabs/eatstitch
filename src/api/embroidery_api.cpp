@@ -2,10 +2,13 @@
 #include "eatstitch/geom/stroke_font.hpp"
 #include "eatstitch/io/brother_palette.hpp"
 
+#include <clipper2/clipper.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -133,6 +136,71 @@ json::Value make_tool_decl(const char* name, const char* desc, json::Value props
     }
     decl["parameters"] = std::move(params);
     return decl;
+}
+
+constexpr double kApiClipperScale = 1000.0; // 0.001 mm integer precision
+
+Clipper2Lib::Paths64 element_to_clipper64(const EmbroideryElement& el) {
+    Clipper2Lib::Paths64 paths;
+    for (const auto& sp : el.subpaths) {
+        if (sp.points.size() < 2) continue;
+        Clipper2Lib::Path64 p;
+        p.reserve(sp.points.size());
+        for (const auto& pt : sp.points) {
+            p.emplace_back(static_cast<int64_t>(std::llround(pt.x * kApiClipperScale)),
+                           static_cast<int64_t>(std::llround(pt.y * kApiClipperScale)));
+        }
+        if (p.size() >= 3) paths.push_back(std::move(p));
+    }
+    return paths;
+}
+
+std::string clipper64_to_svg_d(const Clipper2Lib::Paths64& paths, bool close_paths = true) {
+    std::string d;
+    char buf[64];
+    for (const auto& path : paths) {
+        if (path.size() < 2) continue;
+        for (size_t i = 0; i < path.size(); ++i) {
+            double x = static_cast<double>(path[i].x) / kApiClipperScale;
+            double y = static_cast<double>(path[i].y) / kApiClipperScale;
+            std::snprintf(buf, sizeof(buf), "%s%.2f %.2f", (i == 0 ? (d.empty() ? "M " : " M ") : " L "), x, y);
+            d += buf;
+        }
+        if (close_paths) {
+            d += " Z";
+        } else {
+            double x0 = static_cast<double>(path[0].x) / kApiClipperScale;
+            double y0 = static_cast<double>(path[0].y) / kApiClipperScale;
+            std::snprintf(buf, sizeof(buf), " L %.2f %.2f", x0, y0);
+            d += buf;
+        }
+    }
+    return d;
+}
+
+bool resolve_color_string(const std::string& color_str, ColorRGB& out) {
+    if (color_str.empty()) return false;
+    if (parse_hex_color(color_str, out)) return true;
+    BrotherThreadEntry brother{};
+    if (find_brother_thread(color_str, brother)) {
+        out = brother.rgb;
+        return true;
+    }
+    return false;
+}
+
+int parse_hoop_preset_arg(const json::Value& preset) {
+    if (preset.is_number()) {
+        return std::clamp(preset.as_int(0), 0, kBrotherHoopCount - 1);
+    }
+    if (preset.is_string()) {
+        std::string q = to_lower_copy(preset.as_string());
+        if (q.find("4x4") != std::string::npos || q.find("100") != std::string::npos) return 0;
+        if (q.find("5x7") != std::string::npos || q.find("130") != std::string::npos || q.find("180") != std::string::npos) return 1;
+        if (q.find("6x10") != std::string::npos || q.find("160") != std::string::npos || q.find("260") != std::string::npos) return 2;
+        if (q.find("8x12") != std::string::npos || q.find("200") != std::string::npos || q.find("300") != std::string::npos) return 3;
+    }
+    return -1;
 }
 
 } // namespace
@@ -1099,6 +1167,413 @@ json::Value EmbroideryAPI::tool_transform_elements(const json::Value& args) {
     return res;
 }
 
+json::Value EmbroideryAPI::tool_fit_to_hoop(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    if (hooks_.svg_doc->elements.empty()) {
+        return make_error("Document has no elements to fit.");
+    }
+
+    int target_hoop = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+    if (args.contains("preset") && !args.get("preset").is_null()) {
+        int parsed = parse_hoop_preset_arg(args.get("preset"));
+        if (parsed < 0) {
+            return make_error("Unknown hoop preset. Use '4x4', '5x7', '6x10', or '8x12'.");
+        }
+        target_hoop = parsed;
+    }
+
+    const auto& hoop = kBrotherHoops[target_hoop];
+    float margin = std::clamp(args.get("margin_mm").as_float(5.0f), 0.0f, 30.0f);
+    bool allow_upscale = args.get("allow_upscale").as_bool(false);
+
+    float avail_w = std::max(10.0f, hoop.width_mm - 2.0f * margin);
+    float avail_h = std::max(10.0f, hoop.height_mm - 2.0f * margin);
+
+    StitchBounds all_b;
+    std::vector<std::string> all_ids;
+    all_ids.reserve(hooks_.svg_doc->elements.size());
+    for (const auto& el : hooks_.svg_doc->elements) {
+        all_ids.push_back(el.id);
+        StitchBounds eb = compute_element_bounds(el);
+        if (!eb.valid) continue;
+        if (!all_b.valid) {
+            all_b = eb;
+        } else {
+            all_b.min_x = std::min(all_b.min_x, eb.min_x);
+            all_b.min_y = std::min(all_b.min_y, eb.min_y);
+            all_b.max_x = std::max(all_b.max_x, eb.max_x);
+            all_b.max_y = std::max(all_b.max_y, eb.max_y);
+        }
+    }
+    if (!all_b.valid || all_b.width() < 1e-3f || all_b.height() < 1e-3f) {
+        return make_error("Design has degenerate bounds.");
+    }
+
+    float scale = std::min(avail_w / all_b.width(), avail_h / all_b.height());
+    if (!allow_upscale && scale > 1.0f) scale = 1.0f;
+
+    float target_cx = 0.5f * hooks_.svg_doc->width_mm;
+    float target_cy = 0.5f * hooks_.svg_doc->height_mm;
+    float dx = target_cx - all_b.center_x();
+    float dy = target_cy - all_b.center_y();
+
+    record_mutation_before_edit();
+    if (hooks_.hoop_index) *hooks_.hoop_index = target_hoop;
+    hooks_.svg_doc->transform_elements_mm(all_ids, dx, dy, scale, scale, 0.0f);
+    restitch_and_notify(true);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["scale_applied"] = scale;
+    res["hoop_name"] = hoop.name;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_boolean_op(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    std::string target_id = args.get("target_id").as_string();
+    std::string clip_id = args.get("clip_id").as_string();
+    std::string op_str = to_lower_copy(args.get("op").as_string());
+    bool delete_clip = args.get("delete_clip").as_bool(false);
+
+    if (target_id.empty() || clip_id.empty() || op_str.empty()) {
+        return make_error("Missing required arguments 'target_id', 'clip_id', and 'op'.");
+    }
+
+    const EmbroideryElement* target_el = nullptr;
+    const EmbroideryElement* clip_el = nullptr;
+    for (const auto& el : hooks_.svg_doc->elements) {
+        if (el.id == target_id) target_el = &el;
+        if (el.id == clip_id) clip_el = &el;
+    }
+    if (!target_el) return make_error("Target element not found: '" + target_id + "'.");
+    if (!clip_el) return make_error("Clip element not found: '" + clip_id + "'.");
+
+    Clipper2Lib::ClipType clip_type = Clipper2Lib::ClipType::Difference;
+    if (op_str == "union") clip_type = Clipper2Lib::ClipType::Union;
+    else if (op_str == "difference" || op_str == "subtract") clip_type = Clipper2Lib::ClipType::Difference;
+    else if (op_str == "intersection" || op_str == "intersect") clip_type = Clipper2Lib::ClipType::Intersection;
+    else if (op_str == "xor") clip_type = Clipper2Lib::ClipType::Xor;
+    else return make_error("Invalid op '" + op_str + "'. Use 'union', 'difference', 'intersection', or 'xor'.");
+
+    Clipper2Lib::Paths64 subj = element_to_clipper64(*target_el);
+    Clipper2Lib::Paths64 clip = element_to_clipper64(*clip_el);
+    if (subj.empty() || clip.empty()) {
+        return make_error("Both elements must have closed polygon geometry for boolean operations.");
+    }
+
+    Clipper2Lib::Paths64 out = Clipper2Lib::BooleanOp(clip_type, Clipper2Lib::FillRule::EvenOdd, subj, clip);
+    if (out.empty()) {
+        return make_error("Boolean operation produced an empty shape.");
+    }
+    std::string svg_d = clipper64_to_svg_d(out, true);
+
+    record_mutation_before_edit();
+    if (!hooks_.svg_doc->replace_element_path_mm(target_id, svg_d)) {
+        return make_error("Failed to update target element geometry.");
+    }
+    if (delete_clip && clip_id != target_id) {
+        hooks_.svg_doc->delete_elements_by_ids({clip_id});
+    }
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["target_id"] = target_id;
+    res["op"] = op_str;
+    res["contour_count"] = out.size();
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_offset_element(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    std::string id = args.get("id").as_string();
+    if (id.empty()) return make_error("Missing required argument 'id'.");
+    float dist_mm = std::clamp(args.get("distance_mm").as_float(1.5f), -15.0f, 25.0f);
+
+    const EmbroideryElement* src = nullptr;
+    for (const auto& el : hooks_.svg_doc->elements) {
+        if (el.id == id) { src = &el; break; }
+    }
+    if (!src) return make_error("Element not found: '" + id + "'.");
+
+    Clipper2Lib::Paths64 base = element_to_clipper64(*src);
+    if (base.empty()) return make_error("Element has no polygon geometry to offset.");
+
+    Clipper2Lib::Paths64 unified = Clipper2Lib::Union(base, Clipper2Lib::FillRule::EvenOdd);
+    Clipper2Lib::Paths64 inflated = Clipper2Lib::InflatePaths(
+        unified, dist_mm * kApiClipperScale, Clipper2Lib::JoinType::Round, Clipper2Lib::EndType::Polygon, 2.0, 25.0);
+    if (inflated.empty()) {
+        return make_error("Offset collapsed the shape to empty (try a less negative distance_mm).");
+    }
+
+    std::string type_str = to_lower_copy(args.get("stitch_type").as_string_or("bean"));
+    ElementKind kind = ElementKind::RunningStitch;
+    EmbroideryParams params;
+    if (type_str == "fill" || type_str == "tatami") {
+        kind = ElementKind::Fill;
+    } else if (type_str == "running") {
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 0;
+    } else {
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 1;
+    }
+
+    ColorRGB color = element_primary_color(*src);
+    if (args.contains("color") && args.get("color").is_string() && !args.get("color").as_string().empty()) {
+        if (!resolve_color_string(args.get("color").as_string(), color)) {
+            return make_error("Unrecognized color '" + args.get("color").as_string() + "'.");
+        }
+    }
+
+    std::string svg_d = clipper64_to_svg_d(inflated, true);
+    std::string desired_id = args.get("new_id").as_string_or(id + "_offset");
+    std::string created_id;
+
+    record_mutation_before_edit();
+    if (!hooks_.svg_doc->add_path_mm(desired_id, svg_d, kind, color, params, created_id)) {
+        return make_error("Failed to create offset element.");
+    }
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = created_id;
+    res["distance_mm"] = dist_mm;
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_add_border(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto indices = resolve_element_indices(args.get("target_ids"));
+    if (indices.empty()) {
+        return make_error("No matching elements found for 'target_ids'.");
+    }
+
+    Clipper2Lib::Paths64 combined;
+    for (size_t idx : indices) {
+        auto p = element_to_clipper64(hooks_.svg_doc->elements[idx]);
+        combined.insert(combined.end(), p.begin(), p.end());
+    }
+    if (combined.empty()) {
+        return make_error("Selected elements have no closed geometry to border.");
+    }
+
+    float offset_mm = std::clamp(args.get("offset_mm").as_float(1.5f), -5.0f, 20.0f);
+    float width_mm = std::clamp(args.get("width_mm").as_float(3.0f), 1.2f, 7.0f);
+    std::string style = to_lower_copy(args.get("style").as_string_or("satin"));
+
+    ColorRGB color{17, 17, 17}; // Default Brother Black
+    if (args.contains("color") && args.get("color").is_string() && !args.get("color").as_string().empty()) {
+        if (!resolve_color_string(args.get("color").as_string(), color)) {
+            return make_error("Unrecognized color '" + args.get("color").as_string() + "'.");
+        }
+    }
+
+    Clipper2Lib::Paths64 hull = Clipper2Lib::Union(combined, Clipper2Lib::FillRule::NonZero);
+    Clipper2Lib::Paths64 center_paths = (std::abs(offset_mm) > 0.01f)
+        ? Clipper2Lib::InflatePaths(hull, offset_mm * kApiClipperScale, Clipper2Lib::JoinType::Round, Clipper2Lib::EndType::Polygon, 2.0, 25.0)
+        : hull;
+    if (center_paths.empty()) {
+        return make_error("Border contour collapsed to empty.");
+    }
+
+    // Keep only positive-area outer contours for a clean patch border.
+    Clipper2Lib::Paths64 outers;
+    for (const auto& p : center_paths) {
+        if (Clipper2Lib::Area(p) > 0.0) outers.push_back(p);
+    }
+    if (outers.empty()) outers = center_paths;
+
+    std::string desired_id = args.get("id").as_string_or("patch_border");
+    std::string created_id;
+    EmbroideryParams params;
+    ElementKind kind = ElementKind::RunningStitch;
+    std::string svg_d;
+
+    if (style == "satin" || style == "satin_column") {
+        // Pick the largest outer contour and build a true dual-rail satin border.
+        auto best_it = std::max_element(outers.begin(), outers.end(), [](const auto& a, const auto& b) {
+            return std::abs(Clipper2Lib::Area(a)) < std::abs(Clipper2Lib::Area(b));
+        });
+        Clipper2Lib::Paths64 single{*best_it};
+        double half_w = 0.5 * width_mm * kApiClipperScale;
+        Clipper2Lib::Paths64 outer_r = Clipper2Lib::InflatePaths(single, +half_w, Clipper2Lib::JoinType::Round, Clipper2Lib::EndType::Polygon, 2.0, 25.0);
+        Clipper2Lib::Paths64 inner_r = Clipper2Lib::InflatePaths(single, -half_w, Clipper2Lib::JoinType::Round, Clipper2Lib::EndType::Polygon, 2.0, 25.0);
+
+        if (!outer_r.empty() && !inner_r.empty()) {
+            auto max_path = [](const Clipper2Lib::Paths64& ps) -> Clipper2Lib::Path64 {
+                return *std::max_element(ps.begin(), ps.end(), [](const auto& a, const auto& b) {
+                    return std::abs(Clipper2Lib::Area(a)) < std::abs(Clipper2Lib::Area(b));
+                });
+            };
+            Clipper2Lib::Path64 r_out = max_path(outer_r);
+            Clipper2Lib::Path64 r_in = max_path(inner_r);
+            // Match winding direction
+            if ((Clipper2Lib::Area(r_out) < 0) != (Clipper2Lib::Area(r_in) < 0)) {
+                std::reverse(r_in.begin(), r_in.end());
+            }
+            // Rotate r_in so vertex 0 is closest to r_out[0] for untwisted satin rungs
+            if (!r_out.empty() && !r_in.empty()) {
+                size_t best_j = 0;
+                double best_d2 = std::numeric_limits<double>::max();
+                for (size_t j = 0; j < r_in.size(); ++j) {
+                    double dx = static_cast<double>(r_in[j].x - r_out[0].x);
+                    double dy = static_cast<double>(r_in[j].y - r_out[0].y);
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; best_j = j; }
+                }
+                std::rotate(r_in.begin(), r_in.begin() + static_cast<ptrdiff_t>(best_j), r_in.end());
+            }
+            Clipper2Lib::Paths64 rails{r_out, r_in};
+            svg_d = clipper64_to_svg_d(rails, false);
+            kind = ElementKind::SatinColumn;
+            params.satin_column = true;
+            params.zigzag_spacing_mm = 0.4f;
+        } else {
+            // Fallback to bean border if shape is too small for inner rail
+            svg_d = clipper64_to_svg_d(outers, true);
+            kind = ElementKind::RunningStitch;
+            params.bean_stitch_repeats = 1;
+        }
+    } else if (style == "running") {
+        svg_d = clipper64_to_svg_d(outers, true);
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 0;
+    } else {
+        svg_d = clipper64_to_svg_d(outers, true);
+        kind = ElementKind::RunningStitch;
+        params.bean_stitch_repeats = 1;
+    }
+
+    record_mutation_before_edit();
+    if (!hooks_.svg_doc->add_path_mm(desired_id, svg_d, kind, color, params, created_id)) {
+        return make_error("Failed to create border element.");
+    }
+    restitch_and_notify(false);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["id"] = created_id;
+    res["style"] = element_kind_name(kind);
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+json::Value EmbroideryAPI::tool_optimize_stitch_order(const json::Value& args) {
+    if (!hooks_.svg_doc || !hooks_.has_svg || !*hooks_.has_svg) {
+        return make_error("No SVG document loaded.");
+    }
+    auto& els = hooks_.svg_doc->elements;
+    if (els.size() < 2) {
+        json::Value res = json::Value::object();
+        res["ok"] = true;
+        res["message"] = "Fewer than 2 elements; already optimal.";
+        res["stats"] = build_compact_stats();
+        return res;
+    }
+
+    bool keep_color_blocks = args.get("keep_color_blocks").as_bool(true);
+    size_t jumps_before = hooks_.plan ? hooks_.plan->total_jump_count() : 0;
+
+    // Precompute centroids and brother thread indices
+    struct ItemInfo {
+        size_t orig_idx;
+        uint8_t color_idx;
+        float cx, cy;
+    };
+    std::vector<ItemInfo> items;
+    items.reserve(els.size());
+    for (size_t i = 0; i < els.size(); ++i) {
+        StitchBounds b = compute_element_bounds(els[i]);
+        uint8_t cidx = nearest_brother_palette_index(element_primary_color(els[i]));
+        items.push_back({i, cidx, b.valid ? b.center_x() : 0.0f, b.valid ? b.center_y() : 0.0f});
+    }
+
+    std::vector<size_t> new_order;
+    new_order.reserve(els.size());
+
+    auto greedy_sort_group = [&](std::vector<ItemInfo>& grp, float& cur_x, float& cur_y, bool& has_pos) {
+        std::vector<bool> used(grp.size(), false);
+        for (size_t step = 0; step < grp.size(); ++step) {
+            size_t best = 0;
+            float best_d2 = std::numeric_limits<float>::max();
+            for (size_t j = 0; j < grp.size(); ++j) {
+                if (used[j]) continue;
+                float d2 = has_pos
+                    ? ((grp[j].cx - cur_x) * (grp[j].cx - cur_x) + (grp[j].cy - cur_y) * (grp[j].cy - cur_y))
+                    : static_cast<float>(j);
+                if (d2 < best_d2) { best_d2 = d2; best = j; }
+            }
+            used[best] = true;
+            new_order.push_back(grp[best].orig_idx);
+            cur_x = grp[best].cx;
+            cur_y = grp[best].cy;
+            has_pos = true;
+        }
+    };
+
+    float cur_x = 0.0f, cur_y = 0.0f;
+    bool has_pos = false;
+
+    if (keep_color_blocks) {
+        // Preserve first-seen color block order (typically background -> foreground), merge same colors,
+        // and nearest-neighbor order elements inside each color block.
+        std::vector<uint8_t> color_order;
+        std::unordered_map<uint8_t, std::vector<ItemInfo>> groups;
+        for (const auto& it : items) {
+            if (!groups.count(it.color_idx)) color_order.push_back(it.color_idx);
+            groups[it.color_idx].push_back(it);
+        }
+        for (uint8_t cidx : color_order) {
+            greedy_sort_group(groups[cidx], cur_x, cur_y, has_pos);
+        }
+    } else {
+        greedy_sort_group(items, cur_x, cur_y, has_pos);
+    }
+
+    record_mutation_before_edit();
+
+    std::vector<EmbroideryElement> reordered;
+    reordered.reserve(els.size());
+    for (size_t idx : new_order) reordered.push_back(std::move(els[idx]));
+    els = std::move(reordered);
+
+    for (size_t i = 1; i < els.size(); ++i) {
+        pugi::xml_node prev = els[i - 1].xml_node;
+        pugi::xml_node curr = els[i].xml_node;
+        if (prev && curr && prev.parent() == curr.parent()) {
+            prev.parent().insert_move_after(curr, prev);
+        }
+    }
+
+    restitch_and_notify(false);
+    size_t jumps_after = hooks_.plan ? hooks_.plan->total_jump_count() : 0;
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["jumps_before"] = jumps_before;
+    res["jumps_after"] = jumps_after;
+    res["stats"] = build_compact_stats();
+    return res;
+}
+
 json::Value EmbroideryAPI::tool_undo() {
     if (!undo()) return make_error("Nothing to undo.");
     json::Value res = json::Value::object();
@@ -1130,6 +1605,11 @@ json::Value EmbroideryAPI::call_tool(const std::string& name, const json::Value&
     if (name == "add_shape") return tool_add_shape(args);
     if (name == "delete_elements") return tool_delete_elements(args);
     if (name == "transform_elements") return tool_transform_elements(args);
+    if (name == "fit_to_hoop") return tool_fit_to_hoop(args);
+    if (name == "boolean_op") return tool_boolean_op(args);
+    if (name == "offset_element") return tool_offset_element(args);
+    if (name == "add_border") return tool_add_border(args);
+    if (name == "optimize_stitch_order") return tool_optimize_stitch_order(args);
     if (name == "undo") return tool_undo();
     if (name == "redo") return tool_redo();
     return make_error("Unknown tool: " + name);
@@ -1145,6 +1625,85 @@ std::string EmbroideryAPI::call_tool_json(const std::string& name, const std::st
         args = std::move(parsed.value);
     }
     return json::stringify(call_tool(name, args));
+}
+
+json::Value EmbroideryAPI::trace_rgba(const uint8_t* rgba, int width, int height, const TraceOptions& opts_in) {
+    if (!hooks_.svg_doc || !hooks_.has_svg) {
+        return make_error("SVG document state is not bound.");
+    }
+    TraceOptions opts = opts_in;
+    const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+    const auto& hoop = kBrotherHoops[h_idx];
+    if (opts.canvas_width_mm <= 0.0f) opts.canvas_width_mm = hoop.width_mm;
+    if (opts.canvas_height_mm <= 0.0f) opts.canvas_height_mm = hoop.height_mm;
+    if (opts.target_width_mm <= 0.0f) opts.target_width_mm = std::max(20.0f, hoop.width_mm - 14.0f);
+    if (opts.target_height_mm <= 0.0f) opts.target_height_mm = std::max(20.0f, hoop.height_mm - 14.0f);
+
+    record_mutation_before_edit();
+
+    TraceReport report = trace_rgba_to_svg(rgba, width, height, opts, *hooks_.svg_doc);
+    if (!report.ok) {
+        return make_error(report.error.empty() ? "Tracing failed." : report.error);
+    }
+    *hooks_.has_svg = true;
+    restitch_and_notify(true);
+
+    json::Value res = json::Value::object();
+    res["ok"] = true;
+    res["traced_width_mm"] = report.traced_width_mm;
+    res["traced_height_mm"] = report.traced_height_mm;
+    res["dropped_speckles"] = report.dropped_speckles;
+
+    json::Value created = json::Value::array();
+    for (const auto& id : report.created_ids) created.push_back(id);
+    res["created_ids"] = std::move(created);
+
+    json::Value thin = json::Value::array();
+    for (const auto& id : report.thin_outline_ids) thin.push_back(id);
+    res["thin_outline_ids"] = std::move(thin);
+
+    json::Value layers_arr = json::Value::array();
+    for (const auto& lyr : report.layers) {
+        json::Value lo = json::Value::object();
+        lo["id"] = lyr.id;
+        lo["color"] = color_to_hex(lyr.color);
+        lo["brother_thread"] = lyr.brother_thread;
+        lo["area_mm2"] = lyr.area_mm2;
+        lo["approx_width_mm"] = lyr.approx_width_mm;
+        lo["likely_thin_outline"] = lyr.likely_thin_outline;
+        layers_arr.push_back(std::move(lo));
+    }
+    res["layers"] = std::move(layers_arr);
+    res["stats"] = build_compact_stats();
+    res["warnings"] = build_diagnostics_array();
+    return res;
+}
+
+std::string EmbroideryAPI::trace_rgba_json(const uint8_t* rgba, int width, int height, const std::string& opts_json) {
+    TraceOptions opts;
+    opts.canvas_width_mm = 0.0f;
+    opts.canvas_height_mm = 0.0f;
+    opts.target_width_mm = 0.0f;
+    opts.target_height_mm = 0.0f;
+
+    if (!opts_json.empty()) {
+        auto parsed = json::parse(opts_json);
+        if (parsed.ok && parsed.value.is_object()) {
+            const auto& o = parsed.value;
+            if (o.contains("max_colors")) opts.max_colors = std::clamp(o.get("max_colors").as_int(5), 2, 8);
+            if (o.contains("target_width_mm")) opts.target_width_mm = o.get("target_width_mm").as_float(0.0f);
+            if (o.contains("target_height_mm")) opts.target_height_mm = o.get("target_height_mm").as_float(0.0f);
+            if (o.contains("remove_background")) opts.remove_background = o.get("remove_background").as_bool(true);
+            if (o.contains("min_region_area_mm2")) opts.min_region_area_mm2 = std::clamp(o.get("min_region_area_mm2").as_float(1.5f), 0.2f, 20.0f);
+            if (o.contains("simplify_tolerance_mm")) opts.simplify_tolerance_mm = std::clamp(o.get("simplify_tolerance_mm").as_float(0.22f), 0.05f, 1.5f);
+            if (o.contains("overlap_comp_mm")) opts.overlap_comp_mm = std::clamp(o.get("overlap_comp_mm").as_float(0.25f), 0.0f, 1.0f);
+            if (o.contains("subtract_overlaps")) opts.subtract_overlaps = o.get("subtract_overlaps").as_bool(true);
+            if (o.contains("snap_to_brother_palette")) opts.snap_to_brother_palette = o.get("snap_to_brother_palette").as_bool(true);
+            if (o.contains("append_to_existing")) opts.append_to_existing = o.get("append_to_existing").as_bool(false);
+            if (o.contains("doc_name") && o.get("doc_name").is_string()) opts.doc_name = o.get("doc_name").as_string();
+        }
+    }
+    return json::stringify(trace_rgba(rgba, width, height, opts));
 }
 
 json::Value EmbroideryAPI::gemini_function_declarations() {
@@ -1318,6 +1877,65 @@ json::Value EmbroideryAPI::gemini_function_declarations() {
             "add_shape",
             "Create a mathematically exact geometric embroidery shape, or replace an existing element's shape in-place via replace_id. Prefer add_shape over add_path for standard shapes.",
             std::move(props), {"shape"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["preset"] = schema_prop("STRING", "Optional hoop preset to switch to: '4x4', '5x7', '6x10', or '8x12'. Uses active hoop if omitted.");
+        props["margin_mm"] = schema_prop("NUMBER", "Safety margin inside hoop edges in mm (default 5.0).");
+        props["allow_upscale"] = schema_prop("BOOLEAN", "If true, also scale up smaller designs to fill the hoop (default false).");
+        decls.push_back(make_tool_decl(
+            "fit_to_hoop",
+            "Center and uniformly scale the entire design to fit cleanly within the active or specified Brother hoop.",
+            std::move(props)));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["target_id"] = schema_prop("STRING", "Element ID to modify.");
+        props["clip_id"] = schema_prop("STRING", "Element ID used as the boolean clipper.");
+        props["op"] = schema_prop("STRING", "Boolean operation: 'union', 'difference', 'intersection', or 'xor'.");
+        props["delete_clip"] = schema_prop("BOOLEAN", "If true, delete clip_id after applying the boolean op (default false).");
+        decls.push_back(make_tool_decl(
+            "boolean_op",
+            "Perform exact Clipper2 boolean geometry (union/difference/intersection/xor) between two elements, e.g. removing hidden fill underneath an overlapping shape.",
+            std::move(props), {"target_id", "clip_id", "op"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["id"] = schema_prop("STRING", "Source element ID to offset.");
+        props["distance_mm"] = schema_prop("NUMBER", "Offset distance in mm (positive = outset, negative = inset; default 1.5).");
+        props["stitch_type"] = schema_prop("STRING", "'bean' (default), 'running', or 'fill'.");
+        props["color"] = schema_prop("STRING", "Optional hex or Brother thread color (defaults to source color).");
+        props["new_id"] = schema_prop("STRING", "Optional ID for the new offset element.");
+        decls.push_back(make_tool_decl(
+            "offset_element",
+            "Create an inset or outset vector contour around an existing element using Clipper2.",
+            std::move(props), {"id"}));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["target_ids"] = schema_array_of_strings("Element IDs to enclose with a border, or ['*'] for the entire design.");
+        props["style"] = schema_prop("STRING", "'satin' (default dual-rail satin patch border), 'bean', or 'running'.");
+        props["width_mm"] = schema_prop("NUMBER", "Satin border width in mm (default 3.0, range 1.2-7.0).");
+        props["offset_mm"] = schema_prop("NUMBER", "Outward gap from the design boundary in mm (default 1.5).");
+        props["color"] = schema_prop("STRING", "Hex color or Brother thread name/code (default Black).");
+        props["id"] = schema_prop("STRING", "Optional element ID.");
+        decls.push_back(make_tool_decl(
+            "add_border",
+            "Add a clean satin, bean, or running patch border around selected elements or the entire design.",
+            std::move(props)));
+    }
+
+    {
+        json::Value props = json::Value::object();
+        props["keep_color_blocks"] = schema_prop("BOOLEAN", "Group identical thread colors together to minimize spool changes (default true).");
+        decls.push_back(make_tool_decl(
+            "optimize_stitch_order",
+            "Reorder elements by color block and nearest-neighbor proximity to minimize jump stitches and thread trims.",
+            std::move(props)));
     }
 
     decls.push_back(make_tool_decl("undo", "Undo the last embroidery edit transaction.", json::Value::object()));

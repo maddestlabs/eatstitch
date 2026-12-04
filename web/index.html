@@ -82,14 +82,18 @@
         .chat-tool { align-self: flex-start; font-size: 11px; color: #93c5fd; background: rgba(37, 99, 235, 0.14); border: 1px solid rgba(147, 197, 253, 0.25); border-radius: 8px; padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
         .chat-input-bar { display: flex; gap: 6px; padding: 9px 10px; background: rgba(24, 30, 40, 0.92); border-top: 1px solid rgba(255,255,255,0.1); }
         .chat-input-bar textarea { flex: 1; resize: none; height: 38px; max-height: 96px; background: #0f131a; color: #e6edf5; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit; -webkit-user-select: text; user-select: text; }
+        .concept-card { align-self: flex-start; max-width: 96%; padding: 8px; border-radius: 10px; background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(99, 102, 241, 0.45); display: flex; flex-direction: column; gap: 8px; }
+        .concept-card img { width: 100%; max-height: 220px; object-fit: contain; background: #ffffff; border-radius: 6px; }
+        .concept-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+        .concept-actions select, .concept-actions button { height: 28px; padding: 0 8px; font-size: 12px; border-radius: 6px; }
     </style>
 </head>
 <body>
     <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
     <div class="hud-top">
         <span class="brand">Eatstitch</span>
-        <label class="btn" for="file-input">Open .svg / .pes</label>
-        <input id="file-input" type="file" accept=".svg,.pes,.pec">
+        <label class="btn" for="file-input">Open / Trace</label>
+        <input id="file-input" type="file" accept=".svg,.pes,.pec,.png,.jpg,.jpeg,.webp">
         <select id="hoop-select">
             <option value="0">4×4 in (100×100 mm)</option>
             <option value="1">5×7 in (130×180 mm)</option>
@@ -135,6 +139,12 @@
                 <button id="btn-refresh-models" title="Fetch available models from your Gemini API key">↻</button>
             </div>
             <input id="inp-gemini-model-custom" type="text" placeholder="Enter custom model ID (e.g. gemini-3-pro-preview)" autocomplete="off" style="display:none;">
+            <div style="color:#94a3b8;font-size:11px;">Nano Banana Art Model (for 🎨 Art concepts):</div>
+            <select id="sel-gemini-image-model">
+                <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
+                <option value="gemini-3.1-flash-image-preview">gemini-3.1-flash-image-preview (Nano Banana 2)</option>
+                <option value="gemini-2.0-flash-exp-image-generation">gemini-2.0-flash-exp-image-generation</option>
+            </select>
             <div class="row">
                 <button id="btn-save-key" class="btn-accent" style="flex:1;">Save Key &amp; Model</button>
                 <button id="btn-clear-key">Clear Key</button>
@@ -146,15 +156,16 @@
         </div>
         <div class="chat-chips">
             <button class="chat-chip" data-prompt="Diagnose this embroidery design for hoop fit, jump stitches, and density issues.">Diagnose</button>
-            <button class="chat-chip" data-prompt="Summarize all elements, colors, and stitch counts in this design.">Elements</button>
-            <button class="chat-chip" data-prompt="Switch to the 4x4 hoop and check if the design fits.">Check 4×4</button>
+            <button class="chat-chip" data-prompt="Fit this design cleanly into the active hoop and optimize stitch order to minimize jumps.">Fit &amp; Optimize</button>
+            <button class="chat-chip" data-prompt="Add a 3 mm satin patch border around the whole design.">Satin Border</button>
             <button class="chat-chip" data-prompt="Make all fills slightly denser (0.22 mm row spacing) with underlay enabled.">Denser Fill</button>
         </div>
         <div id="chat-messages" class="chat-messages">
-            <div class="chat-msg assistant">Open an Ink/Stitch .svg or ask me to inspect, diagnose, recolor, reorder, or tune stitch density. Every AI turn can be undone in one click.</div>
+            <div class="chat-msg assistant">Open an Ink/Stitch .svg, drop a PNG/JPG to auto-trace, tap 🎨 Art to generate flat-color concept art with Nano Banana, or chat to edit stitches. Every edit can be undone in one click.</div>
         </div>
         <div class="chat-input-bar">
-            <textarea id="chat-input" placeholder="Ask Gemini to edit or diagnose..." rows="1"></textarea>
+            <textarea id="chat-input" placeholder="Ask Gemini to edit, or describe art and tap 🎨 Art..." rows="1"></textarea>
+            <button id="btn-chat-art" title="Generate or refine flat-color embroidery concept art with Nano Banana">🎨 Art</button>
             <button id="btn-chat-send" class="btn-accent">Send</button>
         </div>
     </div>
@@ -215,8 +226,41 @@
             var canUndo = Module._eatstitch_api_can_undo ? Module._eatstitch_api_can_undo() : 0;
             document.getElementById('btn-undo').disabled = !canUndo;
         }
+        function traceImageToStitches(imgEl, opts) {
+            if (!Module._eatstitch_trace_rgba || !imgEl) return { ok: false, error: 'Tracer not ready.' };
+            var maxDim = 512;
+            var w = imgEl.naturalWidth || imgEl.width;
+            var h = imgEl.naturalHeight || imgEl.height;
+            if (!w || !h) return { ok: false, error: 'Invalid image dimensions.' };
+            if (Math.max(w, h) > maxDim) {
+                var sc = maxDim / Math.max(w, h);
+                w = Math.max(4, Math.round(w * sc));
+                h = Math.max(4, Math.round(h * sc));
+            }
+            var off = document.createElement('canvas'); off.width = w; off.height = h;
+            var ctx = off.getContext('2d'); ctx.drawImage(imgEl, 0, 0, w, h);
+            var imgData = ctx.getImageData(0, 0, w, h).data;
+            var ptr = Module._malloc(imgData.length); Module.HEAPU8.set(imgData, ptr);
+            var raw = Module.ccall('eatstitch_trace_rgba', 'string', ['number', 'number', 'number', 'string'],
+                [ptr, w, h, JSON.stringify(opts || {})]);
+            Module._free(ptr);
+            var res = {};
+            try { res = JSON.parse(raw); } catch (e) { res = { ok: false, error: raw }; }
+            if (res.ok) { document.getElementById('sim-slider').value = 1000; document.getElementById('sim-pct').textContent = '100%'; refreshStats(); }
+            return res;
+        }
         function loadFileObject(f) {
-            if (!f) return; var isSvg = f.name.toLowerCase().endsWith('.svg');
+            if (!f) return;
+            var lower = f.name.toLowerCase();
+            if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp')) {
+                var url = URL.createObjectURL(f);
+                var img = new Image();
+                img.onload = function() { URL.revokeObjectURL(url); traceImageToStitches(img, { max_colors: 5, doc_name: f.name.replace(/\.[^.]+$/, '') }); };
+                img.onerror = function() { URL.revokeObjectURL(url); };
+                img.src = url;
+                return;
+            }
+            var isSvg = lower.endsWith('.svg');
             f.arrayBuffer().then(function(buf) {
                 var bytes = new Uint8Array(buf); var ptr = Module._malloc(bytes.length); Module.HEAPU8.set(bytes, ptr);
                 var ok = isSvg ? Module._eatstitch_load_svg_from_web(ptr, bytes.length) : Module._eatstitch_load_pes_from_web(ptr, bytes.length);
@@ -259,6 +303,7 @@
         (function() {
             var KEY_STORAGE = 'eatstitch.gemini.apiKey';
             var MODEL_STORAGE = 'eatstitch.gemini.model';
+            var IMAGE_MODEL_STORAGE = 'eatstitch.gemini.imageModel';
             var MODELS_CACHE_STORAGE = 'eatstitch.gemini.models';
             var VISION_STORAGE = 'eatstitch.gemini.vision';
             var DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-3-pro-preview'];
@@ -268,6 +313,9 @@
                 'All dimensions are in physical millimeters (mm). ' +
                 'ALWAYS use add_text for lettering/words (pass over_element_id to center text over an element). ' +
                 'ALWAYS prefer add_shape (with replace_id when swapping an existing shape like turning a star into a cross) for standard shapes. ' +
+                'Use fit_to_hoop to scale/center designs into a Brother hoop, add_border for satin/bean/running patch borders, ' +
+                'offset_element for inset/outset contours, boolean_op for Clipper2 union/difference/intersection/xor, ' +
+                'and optimize_stitch_order to group color blocks and minimize jump stitches. ' +
                 'Use add_path/replace_element_path only for custom freeform curves, transform_elements to move/scale/rotate, and delete_elements to remove items. ' +
                 'Keep responses concise and practical, focusing on stitch density, underlay, pull compensation, jump stitches, hoop fit, and Brother thread colors.';
 
@@ -276,13 +324,16 @@
             var messagesEl = document.getElementById('chat-messages');
             var inputEl = document.getElementById('chat-input');
             var sendBtn = document.getElementById('btn-chat-send');
+            var artBtn = document.getElementById('btn-chat-art');
             var keyInput = document.getElementById('inp-gemini-key');
             var modelSel = document.getElementById('sel-gemini-model');
+            var imageModelSel = document.getElementById('sel-gemini-image-model');
             var customModelInput = document.getElementById('inp-gemini-model-custom');
             var visionChk = document.getElementById('chk-gemini-vision');
             var keyDot = document.getElementById('chat-key-dot');
             var chatHistory = [];
             var busy = false;
+            var lastConceptImage = null;
 
             function populateModelSelect(modelNames, selectedModel) {
                 var seen = {}, list = [];
@@ -306,15 +357,17 @@
             function loadPrefs() {
                 var key = localStorage.getItem(KEY_STORAGE) || '';
                 var model = localStorage.getItem(MODEL_STORAGE) || 'gemini-2.5-flash';
+                var imageModel = localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
                 var vision = localStorage.getItem(VISION_STORAGE) === '1';
                 var cachedModels = DEFAULT_MODELS;
                 try { var raw = localStorage.getItem(MODELS_CACHE_STORAGE); if (raw) { var arr = JSON.parse(raw); if (Array.isArray(arr) && arr.length > 0) cachedModels = arr; } } catch (e) {}
                 keyInput.value = key;
                 populateModelSelect(cachedModels, model);
+                imageModelSel.value = imageModel;
                 visionChk.checked = vision;
                 keyDot.classList.toggle('ready', key.length > 0);
                 if (!key) settingsEl.classList.add('open');
-                return { key: key, model: model, vision: vision };
+                return { key: key, model: model, imageModel: imageModel, vision: vision };
             }
             loadPrefs();
 
@@ -335,17 +388,19 @@
             document.getElementById('btn-chat-close').addEventListener('click', function() { drawer.classList.remove('open'); refreshStats(); });
             document.getElementById('btn-chat-settings').addEventListener('click', function() { settingsEl.classList.toggle('open'); });
             document.getElementById('btn-chat-clear').addEventListener('click', function() {
-                chatHistory = []; messagesEl.innerHTML = '';
+                chatHistory = []; lastConceptImage = null; messagesEl.innerHTML = '';
                 appendMsg('chat-msg assistant', 'Chat cleared. Ready for your next embroidery request.');
             });
             document.getElementById('btn-save-key').addEventListener('click', function() {
                 var k = keyInput.value.trim();
                 var m = getSelectedModel();
+                var im = imageModelSel.value || 'gemini-2.5-flash-image';
                 localStorage.setItem(KEY_STORAGE, k);
                 localStorage.setItem(MODEL_STORAGE, m);
+                localStorage.setItem(IMAGE_MODEL_STORAGE, im);
                 localStorage.setItem(VISION_STORAGE, visionChk.checked ? '1' : '0');
                 keyDot.classList.toggle('ready', k.length > 0);
-                if (k) { settingsEl.classList.remove('open'); appendMsg('chat-tool', 'API key saved locally (' + m + ').'); }
+                if (k) { settingsEl.classList.remove('open'); appendMsg('chat-tool', 'API key saved locally (' + m + ' · Art: ' + im + ').'); }
             });
             document.getElementById('btn-refresh-models').addEventListener('click', async function() {
                 var k = keyInput.value.trim() || (localStorage.getItem(KEY_STORAGE) || '');
@@ -391,7 +446,78 @@
                 } catch (e) { return null; }
             }
 
-            async function sendCurrentPrompt() {
+            function appendConceptCard(mimeType, base64, promptLabel) {
+                var card = document.createElement('div'); card.className = 'concept-card';
+                var img = document.createElement('img'); img.src = 'data:' + mimeType + ';base64,' + base64; img.alt = promptLabel || 'Embroidery concept';
+                card.appendChild(img);
+                var actions = document.createElement('div'); actions.className = 'concept-actions';
+                var colorSel = document.createElement('select');
+                [3, 4, 5, 6, 7].forEach(function(n) { var o = document.createElement('option'); o.value = String(n); o.textContent = n + ' colors'; if (n === 5) o.selected = true; colorSel.appendChild(o); });
+                actions.appendChild(colorSel);
+                var btnTrace = document.createElement('button'); btnTrace.textContent = 'Trace to Stitches';
+                btnTrace.addEventListener('click', function() {
+                    var res = traceImageToStitches(img, { max_colors: parseInt(colorSel.value, 10) || 5, doc_name: 'Nano Banana Concept' });
+                    if (res.ok) appendMsg('chat-tool', '✦ Traced ' + (res.created_ids ? res.created_ids.length : 0) + ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches (' + (res.traced_width_mm || 0).toFixed(1) + '×' + (res.traced_height_mm || 0).toFixed(1) + ' mm)');
+                    else appendMsg('chat-msg error', 'Trace failed: ' + (res.error || 'Unknown error'));
+                });
+                actions.appendChild(btnTrace);
+                var btnDigitize = document.createElement('button'); btnDigitize.className = 'btn-accent'; btnDigitize.textContent = 'Trace + AI Digitize';
+                btnDigitize.addEventListener('click', function() {
+                    var res = traceImageToStitches(img, { max_colors: parseInt(colorSel.value, 10) || 5, doc_name: 'Nano Banana Concept' });
+                    if (!res.ok) { appendMsg('chat-msg error', 'Trace failed: ' + (res.error || 'Unknown error')); return; }
+                    appendMsg('chat-tool', '✦ Traced ' + (res.created_ids ? res.created_ids.length : 0) + ' layers · running AI digitizing pass...');
+                    var thinNote = (res.thin_outline_ids && res.thin_outline_ids.length > 0) ? (' Candidate thin outline layers: ' + JSON.stringify(res.thin_outline_ids) + '.') : '';
+                    inputEl.value = 'I just auto-traced this concept image into embroidery layers (' + JSON.stringify(res.layers || []) + ').' + thinNote +
+                        ' Please inspect the design (diagnose_design), optimize stitch order to reduce jump stitches, convert any obvious thin outline layers to bean/running stitch if appropriate, ensure it fits the active hoop, and summarize the digitized result.';
+                    sendCurrentPrompt(true);
+                });
+                actions.appendChild(btnDigitize);
+                var btnNew = document.createElement('button'); btnNew.textContent = 'New Concept';
+                btnNew.addEventListener('click', function() { lastConceptImage = null; appendMsg('chat-tool', 'Concept reference cleared — next 🎨 Art will start from scratch.'); });
+                actions.appendChild(btnNew);
+                card.appendChild(actions); messagesEl.appendChild(card); messagesEl.scrollTop = messagesEl.scrollHeight;
+            }
+
+            async function generateConceptArt() {
+                if (busy) return;
+                var text = inputEl.value.trim();
+                if (!text) { appendMsg('chat-msg error', 'Describe the embroidery artwork you want, then tap 🎨 Art.'); return; }
+                var prefs = loadPrefs();
+                if (!prefs.key) { settingsEl.classList.add('open'); appendMsg('chat-msg error', 'Please enter and save your Gemini API key above first.'); return; }
+                inputEl.value = '';
+                var isRefine = !!lastConceptImage;
+                appendMsg('chat-msg user', (isRefine ? '🎨 Refine art: ' : '🎨 Generate art: ') + text);
+                var thinkingEl = appendMsg('chat-msg assistant', 'Generating flat-color embroidery concept with Nano Banana...');
+                busy = true; sendBtn.disabled = true; artBtn.disabled = true;
+                try {
+                    var parts = [];
+                    if (isRefine) {
+                        parts.push({ inlineData: { mimeType: lastConceptImage.mimeType, data: lastConceptImage.base64 } });
+                        parts.push({ text: 'Edit this flat-color embroidery concept artwork: ' + text + '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), bold simple shapes, NO gradients, NO shading, NO drop shadows, NO realistic 3D thread texture.' });
+                    } else {
+                        parts.push({ text: 'Flat 2D vector enamel-pin / screenprint emblem artwork of: ' + text + '. STRICT REQUIREMENTS for clean embroidery tracing: use at most 5 solid flat colors with sharp crisp edges; pure solid white background (#FFFFFF) with generous margin around the centered subject; bold simple shapes (no tiny speckles or thin hairlines); NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless requested.' });
+                    }
+                    var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(prefs.imageModel) + ':generateContent?key=' + encodeURIComponent(prefs.key);
+                    var resp = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ role: 'user', parts: parts }], generationConfig: { responseModalities: ['IMAGE', 'TEXT'] } }) });
+                    var data = await resp.json();
+                    if (!resp.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+                    var cand = data.candidates && data.candidates[0];
+                    var outParts = (cand && cand.content && cand.content.parts) || [];
+                    var imgData = null, caption = [];
+                    for (var i = 0; i < outParts.length; i++) {
+                        if (outParts[i].text) caption.push(outParts[i].text);
+                        if (outParts[i].inlineData && outParts[i].inlineData.data) imgData = { mimeType: outParts[i].inlineData.mimeType || 'image/png', base64: outParts[i].inlineData.data };
+                    }
+                    thinkingEl.remove();
+                    if (!imgData) appendMsg('chat-msg error', caption.join('\n') || 'Model did not return an image. Check Image Model in settings.');
+                    else { lastConceptImage = imgData; appendConceptCard(imgData.mimeType, imgData.base64, text); if (caption.length > 0) appendMsg('chat-msg assistant', caption.join('\n')); }
+                } catch (err) {
+                    thinkingEl.remove();
+                    appendMsg('chat-msg error', 'Nano Banana error: ' + (err && err.message ? err.message : String(err)));
+                } finally { busy = false; sendBtn.disabled = false; artBtn.disabled = false; messagesEl.scrollTop = messagesEl.scrollHeight; }
+            }
+
+            async function sendCurrentPrompt(forceVision) {
                 if (busy) return;
                 var text = inputEl.value.trim();
                 if (!text) return;
@@ -404,10 +530,10 @@
                 inputEl.value = '';
                 appendMsg('chat-msg user', text);
                 var thinkingEl = appendMsg('chat-msg assistant', 'Thinking...');
-                busy = true; sendBtn.disabled = true;
+                busy = true; sendBtn.disabled = true; artBtn.disabled = true;
 
                 var userParts = [{ text: text }];
-                if (prefs.vision) {
+                if (prefs.vision || forceVision === true) {
                     var b64 = captureCanvasBase64();
                     if (b64) userParts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
                 }
@@ -464,13 +590,14 @@
                     appendMsg('chat-msg error', 'Gemini error: ' + (err && err.message ? err.message : String(err)));
                     refreshStats();
                 } finally {
-                    busy = false; sendBtn.disabled = false;
+                    busy = false; sendBtn.disabled = false; artBtn.disabled = false;
                     messagesEl.scrollTop = messagesEl.scrollHeight;
                 }
             }
 
-            sendBtn.addEventListener('click', sendCurrentPrompt);
-            inputEl.addEventListener('keydown', function(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendCurrentPrompt(); } });
+            sendBtn.addEventListener('click', function() { sendCurrentPrompt(false); });
+            artBtn.addEventListener('click', generateConceptArt);
+            inputEl.addEventListener('keydown', function(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendCurrentPrompt(false); } });
         })();
     </script>
     {{{ SCRIPT }}}

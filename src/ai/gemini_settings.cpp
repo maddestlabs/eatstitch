@@ -44,6 +44,9 @@ GeminiSettings load_gemini_settings() {
             if (obj.contains("model") && obj.get("model").is_string() && !obj.get("model").as_string().empty()) {
                 settings.model = obj.get("model").as_string();
             }
+            if (obj.contains("image_model") && obj.get("image_model").is_string() && !obj.get("image_model").as_string().empty()) {
+                settings.image_model = obj.get("image_model").as_string();
+            }
             if (obj.contains("base_url") && obj.get("base_url").is_string() && !obj.get("base_url").as_string().empty()) {
                 settings.base_url = obj.get("base_url").as_string();
             }
@@ -72,6 +75,7 @@ bool save_gemini_settings(const GeminiSettings& settings) {
     json::Value root = json::Value::object();
     root["api_key"] = settings.api_key;
     root["model"] = settings.model;
+    root["image_model"] = settings.image_model;
     root["base_url"] = settings.base_url;
     root["send_canvas_snapshot"] = settings.send_canvas_snapshot;
 
