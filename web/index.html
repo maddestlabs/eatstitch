@@ -18,10 +18,12 @@
         <header class="topbar">
             <span class="brand"><span class="brand-mark">✦</span> Eatstitch</span>
             <div class="topbar-group">
-                <label class="btn" for="file-input" title="Open .svg, .pes, or attach an image">Open</label>
-                <input id="file-input" type="file" accept=".svg,.pes,.pec,.png,.jpg,.jpeg,.webp">
+                <label class="btn" for="file-input" title="Open .svg, .pes, .pec, or attach an image">Open</label>
+                <input id="file-input" type="file">
+                <button id="btn-projects" title="Saved Designs (Browser Library)">Designs</button>
+                <button id="btn-save-project" title="Save current design to browser library (Ctrl/Cmd+S)">Save</button>
                 <button id="btn-export-pes" class="btn-accent" title="Export Brother .pes embroidery file">Export .pes</button>
-                <button id="btn-save-svg" style="display:none;" title="Save Ink/Stitch-compatible .svg">Save .svg</button>
+                <button id="btn-save-svg" style="display:none;" title="Export Ink/Stitch-compatible .svg file">Export .svg</button>
             </div>
             <span class="topbar-sep"></span>
             <div class="topbar-group">
@@ -53,6 +55,7 @@
                 <div class="tool-rail" aria-label="Canvas Tools">
                     <button id="tool-pan" class="active" title="Pan & Zoom (V)">✋</button>
                     <button id="tool-select" title="Select Element or Drag Region for Gemini Chat (S)">🎯</button>
+                    <button id="tool-fonts" title="Ink/Stitch Embroidery Font Studio (T)">T</button>
                     <div class="rail-sep"></div>
                     <button id="tool-fit" title="Fit Design to View (R)">⤢</button>
                     <button id="tool-jumps" class="active" title="Toggle Jump Stitches (J)">✂</button>
@@ -163,6 +166,7 @@
                             <button id="btn-add-context" class="btn-ghost btn-icon" title="Add image, stitch selection, or snapshot">+</button>
                             <select id="sel-msg-model" class="model-pill" aria-label="Model for this message" title="Select Gemini model for this message"></select>
                             <button id="btn-toggle-vision" class="btn-ghost btn-icon" title="Toggle Vision (attach full canvas snapshot)">👁</button>
+                            <button id="btn-force-art" class="btn-ghost btn-icon" title="Force Nano Banana visual/text edit for this message (auto-resets after send)">🎨</button>
                             <div class="composer-bar-right">
                                 <button id="btn-chat-send" class="btn-accent" title="Send (Enter)">Send</button>
                             </div>
@@ -171,6 +175,63 @@
                 </div>
             </aside>
         </main>
+
+        <!-- Ink/Stitch Live Visual Font Studio Modal -->
+        <div id="font-modal" class="font-modal" aria-hidden="true">
+            <div class="font-modal-card" role="dialog" aria-label="Ink/Stitch Embroidery Font Studio">
+                <div class="font-modal-header">
+                    <div class="font-modal-title">
+                        <span>T</span>
+                        <strong>Ink/Stitch Font Studio</strong>
+                        <small>Pre-digitized satin &amp; running fonts — live preview with your text</small>
+                    </div>
+                    <button id="btn-font-close" class="btn-ghost btn-icon" title="Close">✕</button>
+                </div>
+                <div class="font-modal-controls">
+                    <input id="inp-font-text" type="text" value="Hello!" placeholder="Type your embroidery text..." autocomplete="off">
+                    <div class="font-ctrl-group">
+                        <label>Height <strong id="val-font-height">14 mm</strong></label>
+                        <input id="inp-font-height" type="range" min="5" max="55" value="14">
+                    </div>
+                    <div class="font-ctrl-group">
+                        <label>Thread</label>
+                        <input id="inp-font-color" type="color" value="#1e3a8a" title="Thread Color">
+                    </div>
+                    <label class="font-replace-chk">
+                        <input id="chk-font-replace" type="checkbox">
+                        <span>New design</span>
+                    </label>
+                </div>
+                <div id="font-gallery" class="font-gallery">
+                    <div class="font-loading">Loading Ink/Stitch font library...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Saved Designs (IndexedDB Browser Library) Modal -->
+        <div id="projects-modal" class="font-modal" aria-hidden="true">
+            <div class="font-modal-card" role="dialog" aria-label="Saved Designs">
+                <div class="font-modal-header">
+                    <div class="font-modal-title">
+                        <span>✦</span>
+                        <strong>Saved Designs</strong>
+                        <small>Stored locally in this browser · Auto-saved between sessions</small>
+                    </div>
+                    <button id="btn-projects-close" class="btn-ghost btn-icon" title="Close">✕</button>
+                </div>
+                <div class="font-modal-controls">
+                    <input id="inp-project-name" type="text" value="Untitled Design" placeholder="Design name..." autocomplete="off">
+                    <button id="btn-modal-save" class="btn-accent" title="Save or update current design">Save Current</button>
+                    <button id="btn-modal-save-copy" title="Save as a new separate copy">Save as Copy</button>
+                </div>
+                <div class="projects-hint">
+                    Tip: On iPad/iPhone, add Eatstitch to your Home Screen so Safari keeps saved designs long-term, or export <code>.svg</code> / <code>.pes</code> to Files for backup.
+                </div>
+                <div id="projects-gallery" class="projects-gallery">
+                    <div class="font-loading">Loading saved designs...</div>
+                </div>
+            </div>
+        </div>
     </div>
 
     <script>

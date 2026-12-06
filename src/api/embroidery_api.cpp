@@ -1,4 +1,5 @@
 #include "eatstitch/api/embroidery_api.hpp"
+#include "eatstitch/geom/inkstitch_font.hpp"
 #include "eatstitch/geom/stroke_font.hpp"
 #include "eatstitch/io/brother_palette.hpp"
 
@@ -352,7 +353,7 @@ std::vector<size_t> EmbroideryAPI::resolve_element_indices(const json::Value& id
             return out;
         }
         for (size_t i = 0; i < els.size(); ++i) {
-            if (els[i].id == s) out.push_back(i);
+            if (els[i].id == s || (!els[i].group_id.empty() && els[i].group_id == s)) out.push_back(i);
         }
         return out;
     }
@@ -368,7 +369,10 @@ std::vector<size_t> EmbroideryAPI::resolve_element_indices(const json::Value& id
             wanted.insert(std::move(s));
         }
         for (size_t i = 0; i < els.size(); ++i) {
-            if (all || wanted.count(els[i].id)) out.push_back(i);
+            if (all || wanted.count(els[i].id) ||
+                (!els[i].group_id.empty() && wanted.count(els[i].group_id))) {
+                out.push_back(i);
+            }
         }
     }
     return out;
@@ -488,6 +492,10 @@ json::Value EmbroideryAPI::tool_get_document_summary() {
             json::Value item = json::Value::object();
             item["id"] = el.id;
             item["layer"] = el.layer_name;
+            if (!el.group_id.empty()) {
+                item["group_id"] = el.group_id;
+                item["group_label"] = el.group_label;
+            }
             item["kind"] = element_kind_name(el.kind);
             ColorRGB c = element_primary_color(el);
             item["color_hex"] = color_to_hex(c);
@@ -506,6 +514,60 @@ json::Value EmbroideryAPI::tool_get_document_summary() {
         }
     }
     res["elements"] = std::move(els);
+
+    // Summarize logical groups (e.g. Ink/Stitch text phrases) so Gemini can address them in one call
+    json::Value groups_arr = json::Value::array();
+    if (hooks_.svg_doc && hooks_.has_svg && *hooks_.has_svg) {
+        std::vector<std::string> group_order;
+        struct GroupAgg {
+            std::string label;
+            int count = 0;
+            ColorRGB color{};
+            StitchBounds bounds;
+        };
+        std::unordered_map<std::string, GroupAgg> gmap;
+        for (const auto& el : hooks_.svg_doc->elements) {
+            if (el.group_id.empty()) continue;
+            auto it = gmap.find(el.group_id);
+            if (it == gmap.end()) {
+                group_order.push_back(el.group_id);
+                GroupAgg agg;
+                agg.label = el.group_label.empty() ? el.group_id : el.group_label;
+                agg.color = element_primary_color(el);
+                it = gmap.emplace(el.group_id, std::move(agg)).first;
+            }
+            it->second.count++;
+            StitchBounds b = compute_element_bounds(el);
+            if (b.valid) {
+                if (!it->second.bounds.valid) {
+                    it->second.bounds = b;
+                } else {
+                    it->second.bounds.min_x = std::min(it->second.bounds.min_x, b.min_x);
+                    it->second.bounds.max_x = std::max(it->second.bounds.max_x, b.max_x);
+                    it->second.bounds.min_y = std::min(it->second.bounds.min_y, b.min_y);
+                    it->second.bounds.max_y = std::max(it->second.bounds.max_y, b.max_y);
+                }
+            }
+        }
+        for (const auto& gid : group_order) {
+            const auto& agg = gmap[gid];
+            json::Value go = json::Value::object();
+            go["group_id"] = gid;
+            go["label"] = agg.label;
+            go["member_count"] = agg.count;
+            go["color_hex"] = color_to_hex(agg.color);
+            if (agg.bounds.valid) {
+                json::Value bobj = json::Value::object();
+                bobj["x_mm"] = agg.bounds.min_x;
+                bobj["y_mm"] = agg.bounds.min_y;
+                bobj["width_mm"] = agg.bounds.width();
+                bobj["height_mm"] = agg.bounds.height();
+                go["bounds_mm"] = std::move(bobj);
+            }
+            groups_arr.push_back(std::move(go));
+        }
+    }
+    res["groups"] = std::move(groups_arr);
     return res;
 }
 
@@ -739,9 +801,16 @@ json::Value EmbroideryAPI::tool_reorder_elements(const json::Value& args) {
     std::vector<size_t> new_order;
     std::unordered_set<size_t> seen;
     for (const auto& v : order_val.as_array()) {
-        auto it = id_to_idx.find(v.as_string());
+        std::string key = v.as_string();
+        auto it = id_to_idx.find(key);
         if (it != id_to_idx.end() && seen.insert(it->second).second) {
             new_order.push_back(it->second);
+        } else {
+            for (size_t i = 0; i < els.size(); ++i) {
+                if (!els[i].group_id.empty() && els[i].group_id == key && seen.insert(i).second) {
+                    new_order.push_back(i);
+                }
+            }
         }
     }
     if (new_order.empty()) {
@@ -1715,6 +1784,96 @@ std::string EmbroideryAPI::trace_rgba_json(const uint8_t* rgba, int width, int h
         }
     }
     return json::stringify(trace_rgba(rgba, width, height, opts));
+}
+
+std::string EmbroideryAPI::add_inkstitch_text_json(const std::string& font_json,
+                                                   const std::string& font_svg,
+                                                   const std::string& opts_json) {
+    if (!hooks_.svg_doc || !hooks_.has_svg) {
+        return json::stringify(make_error("SVG document state is not bound."));
+    }
+
+    std::string text;
+    float height_mm = 15.0f;
+    std::string color_str = "#111827";
+    std::string id_prefix = "font_text";
+    std::string over_id;
+    bool has_x = false, has_y = false;
+    float x_mm = 50.0f, y_mm = 50.0f;
+    bool replace_doc = false;
+
+    if (!opts_json.empty()) {
+        auto parsed = json::parse(opts_json);
+        if (parsed.ok && parsed.value.is_object()) {
+            const auto& o = parsed.value;
+            if (o.contains("text") && o.get("text").is_string()) text = o.get("text").as_string();
+            if (o.contains("height_mm")) height_mm = std::clamp(o.get("height_mm").as_float(15.0f), 3.0f, 95.0f);
+            if (o.contains("color") && o.get("color").is_string()) color_str = o.get("color").as_string();
+            if (o.contains("id_prefix") && o.get("id_prefix").is_string()) id_prefix = o.get("id_prefix").as_string();
+            if (o.contains("over_element_id") && o.get("over_element_id").is_string()) over_id = o.get("over_element_id").as_string();
+            if (o.contains("x_mm")) { x_mm = o.get("x_mm").as_float(50.0f); has_x = true; }
+            if (o.contains("y_mm")) { y_mm = o.get("y_mm").as_float(50.0f); has_y = true; }
+            if (o.contains("replace_document")) replace_doc = o.get("replace_document").as_bool(false);
+        }
+    }
+
+    if (text.empty()) {
+        return json::stringify(make_error("Missing required 'text' option."));
+    }
+
+    ColorRGB color{17, 24, 39};
+    BrotherThreadEntry brother{};
+    if (!parse_hex_color(color_str, color)) {
+        if (find_brother_thread(color_str, brother)) {
+            color = brother.rgb;
+        }
+    }
+
+    record_mutation_before_edit();
+
+    if (replace_doc || !(*hooks_.has_svg)) {
+        const int h_idx = hooks_.hoop_index ? std::clamp(*hooks_.hoop_index, 0, kBrotherHoopCount - 1) : 0;
+        const auto& hoop = kBrotherHoops[h_idx];
+        hooks_.svg_doc->init_blank(hoop.width_mm, hoop.height_mm, text);
+        *hooks_.has_svg = true;
+    }
+
+    if (!has_x || !has_y) {
+        float cx = 0.5f * hooks_.svg_doc->width_mm;
+        float cy = 0.5f * hooks_.svg_doc->height_mm;
+        if (!over_id.empty()) {
+            for (const auto& el : hooks_.svg_doc->elements) {
+                if (el.id == over_id) {
+                    StitchBounds b = compute_element_bounds(el);
+                    if (b.valid) { cx = b.center_x(); cy = b.center_y(); }
+                    break;
+                }
+            }
+        }
+        if (!has_x) x_mm = cx;
+        if (!has_y) y_mm = cy;
+    }
+
+    auto tr = geom::add_inkstitch_font_text(
+        *hooks_.svg_doc, font_json, font_svg, text, x_mm, y_mm, height_mm, color, id_prefix);
+
+    if (!tr.ok) {
+        return json::stringify(make_error(tr.error));
+    }
+
+    restitch_and_notify(replace_doc);
+
+    json::Value out = json::Value::object();
+    out["ok"] = true;
+    json::Value ids = json::Value::array();
+    for (const auto& cid : tr.created_ids) ids.push_back(cid);
+    out["created_ids"] = std::move(ids);
+    out["width_mm"] = tr.width_mm;
+    out["height_mm"] = tr.height_mm;
+    out["applied_scale"] = tr.applied_scale;
+    out["scale_warning"] = tr.scale_warning;
+    out["stats"] = build_compact_stats();
+    return json::stringify(out);
 }
 
 json::Value EmbroideryAPI::gemini_function_declarations() {

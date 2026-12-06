@@ -488,6 +488,14 @@ const char* eatstitch_trace_rgba(const uint8_t* rgba, int width, int height, con
     return g_app.api_response_cache.c_str();
 }
 
+const char* eatstitch_add_inkstitch_text(const char* font_json, const char* font_svg, const char* opts_json) {
+    g_app.api_response_cache = g_app.api.add_inkstitch_text_json(
+        font_json ? font_json : "",
+        font_svg ? font_svg : "",
+        opts_json ? opts_json : "{}");
+    return g_app.api_response_cache.c_str();
+}
+
 } // extern "C"
 
 namespace {
@@ -620,6 +628,86 @@ eatstitch::json::Value build_element_overlay_json(const eatstitch::EmbroideryEle
     return obj;
 }
 
+eatstitch::json::Value build_group_overlay_json(const std::string& gid, float svg_cx, float svg_cy) {
+    using eatstitch::json::Value;
+    Value obj = Value::object();
+    obj["id"] = gid;
+    obj["kind"] = "group";
+    obj["is_group"] = true;
+
+    std::string label = gid;
+    eatstitch::ColorRGB col{30, 58, 138};
+    bool has_col = false;
+    int member_count = 0;
+    float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+    bool valid = false;
+    Value polys = Value::array();
+
+    for (const auto& el : g_app.svg_doc.elements) {
+        if (el.group_id != gid) continue;
+        ++member_count;
+        if (!el.group_label.empty()) label = el.group_label;
+        if (!has_col) {
+            col = (el.kind == eatstitch::ElementKind::Fill)
+                ? (el.has_fill ? el.fill_color : el.stroke_color)
+                : (el.has_stroke ? el.stroke_color : el.fill_color);
+            has_col = true;
+        }
+        for (const auto& sp : el.subpaths) {
+            if (sp.points.empty()) continue;
+            Value poly = Value::array();
+            size_t n = sp.points.size();
+            size_t step = std::max<size_t>(1, n / 48);
+            for (size_t i = 0; i < n; i += step) {
+                const auto& pt = sp.points[i];
+                min_x = std::min(min_x, pt.x);
+                min_y = std::min(min_y, pt.y);
+                max_x = std::max(max_x, pt.x);
+                max_y = std::max(max_y, pt.y);
+                valid = true;
+                Value pair = Value::array();
+                pair.push_back(static_cast<double>(pt.x - svg_cx));
+                pair.push_back(static_cast<double>(pt.y - svg_cy));
+                poly.push_back(std::move(pair));
+            }
+            if (sp.closed && n > 1) {
+                const auto& p0 = sp.points.front();
+                Value pair = Value::array();
+                pair.push_back(static_cast<double>(p0.x - svg_cx));
+                pair.push_back(static_cast<double>(p0.y - svg_cy));
+                poly.push_back(std::move(pair));
+            }
+            polys.push_back(std::move(poly));
+        }
+    }
+
+    obj["label"] = label;
+    obj["member_count"] = member_count;
+    obj["color"] = rgb_to_hex(col);
+
+    Value wb = Value::object();
+    Value sb = Value::object();
+    if (valid) {
+        wb["min_x"] = static_cast<double>(min_x - svg_cx);
+        wb["min_y"] = static_cast<double>(min_y - svg_cy);
+        wb["max_x"] = static_cast<double>(max_x - svg_cx);
+        wb["max_y"] = static_cast<double>(max_y - svg_cy);
+        sb["min_x"] = static_cast<double>(min_x);
+        sb["min_y"] = static_cast<double>(min_y);
+        sb["max_x"] = static_cast<double>(max_x);
+        sb["max_y"] = static_cast<double>(max_y);
+        obj["width_mm"] = static_cast<double>(max_x - min_x);
+        obj["height_mm"] = static_cast<double>(max_y - min_y);
+    } else {
+        obj["width_mm"] = 0.0;
+        obj["height_mm"] = 0.0;
+    }
+    obj["world_bounds_mm"] = std::move(wb);
+    obj["svg_bounds_mm"] = std::move(sb);
+    obj["polylines_world_mm"] = std::move(polys);
+    return obj;
+}
+
 } // namespace
 
 extern "C" {
@@ -642,8 +730,16 @@ const char* eatstitch_get_elements_json() {
     if (g_app.has_svg) {
         float svg_cx = 0.0f, svg_cy = 0.0f;
         compute_svg_center_mm(g_app.svg_doc, svg_cx, svg_cy);
+        std::vector<std::string> emitted_groups;
         for (const auto& el : g_app.svg_doc.elements) {
-            arr.push_back(build_element_overlay_json(el, svg_cx, svg_cy));
+            if (!el.group_id.empty()) {
+                if (std::find(emitted_groups.begin(), emitted_groups.end(), el.group_id) == emitted_groups.end()) {
+                    emitted_groups.push_back(el.group_id);
+                    arr.push_back(build_group_overlay_json(el.group_id, svg_cx, svg_cy));
+                }
+            } else {
+                arr.push_back(build_element_overlay_json(el, svg_cx, svg_cy));
+            }
         }
     }
     g_app.ui_query_cache = eatstitch::json::stringify(arr);
@@ -739,7 +835,9 @@ const char* eatstitch_pick_at_pixel(float px, float py) {
             if (matched) {
                 res["hit"] = true;
                 res["type"] = "element";
-                res["element"] = build_element_overlay_json(el, svg_cx, svg_cy);
+                res["element"] = !el.group_id.empty()
+                    ? build_group_overlay_json(el.group_id, svg_cx, svg_cy)
+                    : build_element_overlay_json(el, svg_cx, svg_cy);
                 g_app.ui_query_cache = eatstitch::json::stringify(res);
                 return g_app.ui_query_cache.c_str();
             }

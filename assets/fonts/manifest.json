@@ -1,0 +1,113 @@
+[
+  {
+    "id": "small_font",
+    "name": "Ink/Stitch Small Font",
+    "description": "Ink/Stitch Small Font is suited for small characters.",
+    "keywords": [
+      "sans_serif",
+      "tiny",
+      "satin",
+      "latin"
+    ],
+    "size_mm": 5.08,
+    "min_scale": 0.7,
+    "max_scale": 3.0,
+    "min_mm": 3.6,
+    "max_mm": 15.2,
+    "letter_case": "",
+    "license": "SIL Open Font License v1.1",
+    "svg": "ltr.svg"
+  },
+  {
+    "id": "geneva_simple",
+    "name": "Geneva Simple Sans",
+    "description": "Geneva Simple Sans is a satin font.",
+    "keywords": [
+      "sans_serif",
+      "satin",
+      "latin"
+    ],
+    "size_mm": 10.0,
+    "min_scale": 1.0,
+    "max_scale": 2.0,
+    "min_mm": 10.0,
+    "max_mm": 20.0,
+    "letter_case": "",
+    "license": "SCC-BY-SA 2.5",
+    "svg": "ltr.svg"
+  },
+  {
+    "id": "violin_serif",
+    "name": "Violin Serif",
+    "description": "Violin Serif is a condensed serif satin font.",
+    "keywords": [
+      "serif",
+      "satin",
+      "latin"
+    ],
+    "size_mm": 28.0,
+    "min_scale": 0.8,
+    "max_scale": 1.2,
+    "min_mm": 22.4,
+    "max_mm": 33.6,
+    "letter_case": "",
+    "license": "SIL Open Font License v1.1",
+    "svg": "ltr.svg"
+  },
+  {
+    "id": "learning_curve",
+    "name": "Learning curve",
+    "description": "Learning curve is a small running stitch script font.",
+    "keywords": [
+      "handwriting",
+      "running_stitch",
+      "latin"
+    ],
+    "size_mm": 16.0,
+    "min_scale": 0.9,
+    "max_scale": 2.0,
+    "min_mm": 14.4,
+    "max_mm": 32.0,
+    "letter_case": "",
+    "license": "SCC-BY-SA 4.0",
+    "svg": "ltr.svg"
+  },
+  {
+    "id": "emilio_20",
+    "name": "Emilio 20",
+    "description": "Emilio 20 contains only capitals and numbers. Every satin has zigzag underlay.",
+    "keywords": [
+      "display",
+      "monogram",
+      "serif",
+      "satin",
+      "latin"
+    ],
+    "size_mm": 48.5,
+    "min_scale": 0.7,
+    "max_scale": 1.4,
+    "min_mm": 33.9,
+    "max_mm": 67.9,
+    "letter_case": "upper",
+    "license": "SCC-BY-SA 4.0",
+    "svg": "ltr.svg"
+  },
+  {
+    "id": "chicken_scratch",
+    "name": "Chicken Scratch",
+    "description": "A handwritten font.",
+    "keywords": [
+      "handwriting",
+      "satin",
+      "latin"
+    ],
+    "size_mm": 23.0,
+    "min_scale": 0.8,
+    "max_scale": 1.2,
+    "min_mm": 18.4,
+    "max_mm": 27.6,
+    "letter_case": "",
+    "license": "SIL Open Font License v1.1",
+    "svg": "ltr.svg"
+  }
+]

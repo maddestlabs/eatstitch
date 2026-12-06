@@ -46,6 +46,9 @@ struct EmbroideryParams {
     bool satin_column = false;
     float zigzag_spacing_mm = 0.4f;
     float pull_compensation_mm = 0.0f;
+    bool center_walk_underlay = false;
+    bool contour_underlay = false;
+    bool zigzag_underlay = false;
 
     // Ties / trims
     int ties = 0; // 0 = both, 1 = before, 2 = after, 3 = neither
@@ -55,6 +58,8 @@ struct EmbroideryParams {
 struct EmbroideryElement {
     std::string id;
     std::string layer_name;
+    std::string group_id;    // Outermost logical group ID (e.g. "font_geneva_simple_group")
+    std::string group_label; // Human-readable group label (e.g. "Text: Hello!")
     pugi::xml_node xml_node; // Preserved DOM node for lossless round-trip save
 
     ElementKind kind = ElementKind::Fill;
@@ -106,6 +111,8 @@ public:
                      ColorRGB color,
                      const EmbroideryParams& params,
                      std::string& out_id);
+    // Appends a <g> group whose local coordinate space is physical millimeters (mm).
+    pugi::xml_node append_mm_group(const std::string& desired_id, const std::string& label);
     bool replace_element_path_mm(const std::string& id, const std::string& svg_d_mm);
     size_t delete_elements_by_ids(const std::vector<std::string>& ids);
     size_t transform_elements_mm(const std::vector<std::string>& ids,

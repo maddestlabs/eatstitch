@@ -489,17 +489,56 @@ double polyline_length(const Polyline& pl) {
     return len;
 }
 
-Pt sample_polyline(const Polyline& pl, double frac) {
-    double total = polyline_length(pl);
-    if (total < 1e-6 || pl.points.empty()) {
-        return pl.points.empty() ? Pt{} : Pt{pl.points[0].x, pl.points[0].y};
+// Segment-segment intersection returning parameter t along (p0->p1) if crossing or within tol_mm.
+bool seg_intersect_rung(Pt a0, Pt a1, Pt b0, Pt b1, double& out_ta, double tol_mm = 0.15) {
+    double dax = a1.x - a0.x, day = a1.y - a0.y;
+    double dbx = b1.x - b0.x, dby = b1.y - b0.y;
+    double denom = dax * dby - day * dbx;
+    if (std::abs(denom) > 1e-9) {
+        double qpx = b0.x - a0.x, qpy = b0.y - a0.y;
+        double ta = (qpx * dby - qpy * dbx) / denom;
+        double tb = (qpx * day - qpy * dax) / denom;
+        double len_a = std::hypot(dax, day);
+        double len_b = std::hypot(dbx, dby);
+        double eps_a = (len_a > 1e-6) ? (tol_mm / len_a) : 0.0;
+        double eps_b = (len_b > 1e-6) ? (tol_mm / len_b) : 0.0;
+        if (ta >= -eps_a && ta <= 1.0 + eps_a && tb >= -eps_b && tb <= 1.0 + eps_b) {
+            out_ta = std::clamp(ta, 0.0, 1.0);
+            return true;
+        }
     }
-    double target = std::clamp(frac, 0.0, 1.0) * total;
+    return false;
+}
+
+// Find arc-length distance along `rail` where `rung` crosses it. Returns -1.0 if no intersection.
+double find_rung_rail_arc(const Polyline& rail, const Polyline& rung) {
+    if (rail.points.size() < 2 || rung.points.size() < 2) return -1.0;
+    double acc = 0.0;
+    for (size_t i = 1; i < rail.points.size(); ++i) {
+        Pt a0{rail.points[i - 1].x, rail.points[i - 1].y};
+        Pt a1{rail.points[i].x, rail.points[i].y};
+        double seg_len = std::hypot(a1.x - a0.x, a1.y - a0.y);
+        for (size_t j = 1; j < rung.points.size(); ++j) {
+            Pt b0{rung.points[j - 1].x, rung.points[j - 1].y};
+            Pt b1{rung.points[j].x, rung.points[j].y};
+            double ta = 0.0;
+            if (seg_intersect_rung(a0, a1, b0, b1, ta)) {
+                return acc + ta * seg_len;
+            }
+        }
+        acc += seg_len;
+    }
+    return -1.0;
+}
+
+Pt sample_polyline_at_arc(const Polyline& pl, double arc_s) {
+    if (pl.points.empty()) return {};
+    if (arc_s <= 0.0) return {pl.points.front().x, pl.points.front().y};
     double acc = 0.0;
     for (size_t i = 1; i < pl.points.size(); ++i) {
         double seg = std::hypot(pl.points[i].x - pl.points[i - 1].x, pl.points[i].y - pl.points[i - 1].y);
-        if (acc + seg >= target && seg > 1e-6) {
-            double t = (target - acc) / seg;
+        if (acc + seg >= arc_s && seg > 1e-6) {
+            double t = (arc_s - acc) / seg;
             return {
                 pl.points[i - 1].x + (pl.points[i].x - pl.points[i - 1].x) * t,
                 pl.points[i - 1].y + (pl.points[i].y - pl.points[i - 1].y) * t
@@ -510,6 +549,62 @@ Pt sample_polyline(const Polyline& pl, double frac) {
     return {pl.points.back().x, pl.points.back().y};
 }
 
+double polyline_signed_area(const Polyline& pl) {
+    if (pl.points.size() < 3) return 0.0;
+    double area = 0.0;
+    for (size_t i = 0; i < pl.points.size(); ++i) {
+        const Vec2& a = pl.points[i];
+        const Vec2& b = pl.points[(i + 1) % pl.points.size()];
+        area += static_cast<double>(a.x) * b.y - static_cast<double>(b.x) * a.y;
+    }
+    return 0.5 * area;
+}
+
+Polyline ensure_closed_points(const Polyline& src) {
+    Polyline out = src;
+    if (out.closed && out.points.size() >= 2) {
+        float dx = out.points.front().x - out.points.back().x;
+        float dy = out.points.front().y - out.points.back().y;
+        if (std::hypot(dx, dy) > 1e-3f) {
+            out.points.push_back(out.points.front());
+        }
+    }
+    return out;
+}
+
+Polyline rotate_closed_polyline_to_arc(const Polyline& src, double arc_s) {
+    Polyline base = ensure_closed_points(src);
+    double total = polyline_length(base);
+    if (base.points.size() < 3 || total < 1e-6) return base;
+    double s = std::fmod(arc_s, total);
+    if (s < 0.0) s += total;
+
+    Pt seam = sample_polyline_at_arc(base, s);
+    Polyline out;
+    out.closed = true;
+    out.points.push_back({static_cast<float>(seam.x), static_cast<float>(seam.y)});
+
+    // Walk remaining vertices from seam to end, then from start to seam
+    double acc = 0.0;
+    size_t split_idx = base.points.size();
+    for (size_t i = 1; i < base.points.size(); ++i) {
+        double seg = std::hypot(base.points[i].x - base.points[i - 1].x, base.points[i].y - base.points[i - 1].y);
+        if (acc + seg >= s) {
+            split_idx = i;
+            break;
+        }
+        acc += seg;
+    }
+    for (size_t i = split_idx; i < base.points.size(); ++i) {
+        out.points.push_back(base.points[i]);
+    }
+    for (size_t i = 1; i < split_idx; ++i) {
+        out.points.push_back(base.points[i]);
+    }
+    out.points.push_back({static_cast<float>(seam.x), static_cast<float>(seam.y)});
+    return out;
+}
+
 void generate_satin_element(const EmbroideryElement& elem, const EmbroideryParams& p,
                             PenState& pen, std::vector<StitchPoint>& out) {
     if (elem.subpaths.size() < 2) {
@@ -517,32 +612,136 @@ void generate_satin_element(const EmbroideryElement& elem, const EmbroideryParam
         return;
     }
 
+    // 1. Identify the 2 rails vs. rungs.
+    //    Sort candidate subpaths by length descending; if >2 subpaths, prefer the pair among
+    //    the top-3 longest that has the most other subpaths crossing BOTH rails.
     std::vector<size_t> idx(elem.subpaths.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
     std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
         return polyline_length(elem.subpaths[a]) > polyline_length(elem.subpaths[b]);
     });
 
-    const Polyline& rail_a = elem.subpaths[idx[0]];
-    const Polyline& rail_b = elem.subpaths[idx[1]];
-    double avg_len = 0.5 * (polyline_length(rail_a) + polyline_length(rail_b));
-    double spacing = std::clamp(static_cast<double>(p.zigzag_spacing_mm), 0.2, 2.0);
-    int steps = std::max(4, static_cast<int>(std::ceil(avg_len / (spacing * 0.5))));
+    size_t rail_a_idx = idx[0];
+    size_t rail_b_idx = idx[1];
+    if (idx.size() >= 3) {
+        int best_hits = -1;
+        size_t lim = std::min<size_t>(idx.size(), 3);
+        for (size_t i = 0; i < lim; ++i) {
+            for (size_t j = i + 1; j < lim; ++j) {
+                Polyline ca = ensure_closed_points(elem.subpaths[idx[i]]);
+                Polyline cb = ensure_closed_points(elem.subpaths[idx[j]]);
+                int hits = 0;
+                for (size_t k = 0; k < elem.subpaths.size(); ++k) {
+                    if (k == idx[i] || k == idx[j]) continue;
+                    if (find_rung_rail_arc(ca, elem.subpaths[k]) >= 0.0 &&
+                        find_rung_rail_arc(cb, elem.subpaths[k]) >= 0.0) {
+                        ++hits;
+                    }
+                }
+                if (hits > best_hits) {
+                    best_hits = hits;
+                    rail_a_idx = idx[i];
+                    rail_b_idx = idx[j];
+                }
+            }
+        }
+    }
 
-    bool reverse_b = false;
-    Pt a0{rail_a.points.front().x, rail_a.points.front().y};
-    Pt b0{rail_b.points.front().x, rail_b.points.front().y};
-    Pt b1{rail_b.points.back().x, rail_b.points.back().y};
-    if (dist_pt(a0, b1) < dist_pt(a0, b0)) reverse_b = true;
+    Polyline rail_a = ensure_closed_points(elem.subpaths[rail_a_idx]);
+    Polyline rail_b = ensure_closed_points(elem.subpaths[rail_b_idx]);
+    if (rail_a.points.size() < 2 || rail_b.points.size() < 2) {
+        generate_running_element(elem, p, pen, out);
+        return;
+    }
+
+    std::vector<const Polyline*> rungs;
+    for (size_t k = 0; k < elem.subpaths.size(); ++k) {
+        if (k != rail_a_idx && k != rail_b_idx && elem.subpaths[k].points.size() >= 2) {
+            rungs.push_back(&elem.subpaths[k]);
+        }
+    }
+
+    const bool both_closed = (rail_a.closed && rail_b.closed);
+
+    // 2. Align rail directions & closed-loop seams
+    if (both_closed) {
+        if (polyline_signed_area(rail_a) * polyline_signed_area(rail_b) < 0.0) {
+            std::reverse(rail_b.points.begin(), rail_b.points.end());
+        }
+        double seam_a = -1.0, seam_b = -1.0;
+        for (const Polyline* rg : rungs) {
+            double sa = find_rung_rail_arc(rail_a, *rg);
+            double sb = find_rung_rail_arc(rail_b, *rg);
+            if (sa >= 0.0 && sb >= 0.0) {
+                seam_a = sa;
+                seam_b = sb;
+                break;
+            }
+        }
+        if (seam_a >= 0.0 && seam_b >= 0.0) {
+            rail_a = rotate_closed_polyline_to_arc(rail_a, seam_a);
+            rail_b = rotate_closed_polyline_to_arc(rail_b, seam_b);
+        } else {
+            // Rotate rail_b to start at vertex closest to rail_a[0]
+            Pt a0{rail_a.points.front().x, rail_a.points.front().y};
+            double best_d = 1e30;
+            double best_s = 0.0;
+            double acc = 0.0;
+            for (size_t i = 0; i < rail_b.points.size(); ++i) {
+                if (i > 0) {
+                    acc += std::hypot(rail_b.points[i].x - rail_b.points[i - 1].x,
+                                      rail_b.points[i].y - rail_b.points[i - 1].y);
+                }
+                double d = dist_pt(a0, {rail_b.points[i].x, rail_b.points[i].y});
+                if (d < best_d) {
+                    best_d = d;
+                    best_s = acc;
+                }
+            }
+            rail_b = rotate_closed_polyline_to_arc(rail_b, best_s);
+        }
+    } else {
+        Pt a0{rail_a.points.front().x, rail_a.points.front().y};
+        Pt a1{rail_a.points.back().x, rail_a.points.back().y};
+        Pt b0{rail_b.points.front().x, rail_b.points.front().y};
+        Pt b1{rail_b.points.back().x, rail_b.points.back().y};
+        if (dist_pt(a0, b1) + dist_pt(a1, b0) < dist_pt(a0, b0) + dist_pt(a1, b1)) {
+            std::reverse(rail_b.points.begin(), rail_b.points.end());
+        }
+    }
+
+    double len_a = polyline_length(rail_a);
+    double len_b = polyline_length(rail_b);
+    if (len_a < 1e-4 || len_b < 1e-4) {
+        generate_running_element(elem, p, pen, out);
+        return;
+    }
+
+    // 3. Collect rung intersections along (rail_a, rail_b) and build monotonic sections
+    std::vector<std::pair<double, double>> splits;
+    splits.push_back({0.0, 0.0});
+    std::vector<std::pair<double, double>> raw_rungs;
+    for (const Polyline* rg : rungs) {
+        double sa = find_rung_rail_arc(rail_a, *rg);
+        double sb = find_rung_rail_arc(rail_b, *rg);
+        if (sa > 0.05 && sa < len_a - 0.05 && sb > 0.05 && sb < len_b - 0.05) {
+            raw_rungs.push_back({sa, sb});
+        }
+    }
+    std::sort(raw_rungs.begin(), raw_rungs.end(), [](const auto& x, const auto& y) {
+        return x.first < y.first;
+    });
+    for (const auto& rp : raw_rungs) {
+        if (rp.first > splits.back().first + 0.05 && rp.second > splits.back().second + 0.05) {
+            splits.push_back(rp);
+        }
+    }
+    splits.push_back({len_a, len_b});
 
     const bool allow_ties = (p.ties == 0 || p.ties == 1 || p.ties == 2);
     Clipper2Lib::Paths64 empty_region;
 
-    for (int i = 0; i <= steps; ++i) {
-        double u = static_cast<double>(i) / static_cast<double>(steps);
-        Pt pa = sample_polyline(rail_a, u);
-        Pt pb = sample_polyline(rail_b, reverse_b ? (1.0 - u) : u);
-
+    auto apply_pull = [&](Pt& pa, Pt& pb) {
         if (std::abs(p.pull_compensation_mm) > 0.01f) {
             double d = dist_pt(pa, pb);
             if (d > 1e-4) {
@@ -554,21 +753,102 @@ void generate_satin_element(const EmbroideryElement& elem, const EmbroideryParam
                 pb.y += ny * p.pull_compensation_mm;
             }
         }
+    };
 
-        Pt target = (i % 2 == 0) ? pa : pb;
-        if (i == 0) {
-            if (!pen.has_pen) {
-                out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Jump});
-                if (allow_ties) emit_lock_stitches(out, target, pb);
-                else out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Stitch});
-            } else {
-                emit_smart_transition(out, empty_region, pen.pos, target, pb, allow_ties);
-            }
+    auto emit_first_or_move = [&](Pt target, Pt next_dir) {
+        if (!pen.has_pen) {
+            out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Jump});
+            if (allow_ties) emit_lock_stitches(out, target, next_dir);
+            else out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Stitch});
         } else {
-            out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Stitch});
+            emit_smart_transition(out, empty_region, pen.pos, target, next_dir, allow_ties);
         }
         pen.pos = target;
         pen.has_pen = true;
+    };
+
+    // 4. Optional Satin Underlay (center-walk / contour / zig-zag)
+    if (p.center_walk_underlay || p.contour_underlay) {
+        std::vector<Pt> center_pts;
+        std::vector<Pt> left_pts;
+        std::vector<Pt> right_pts;
+        for (size_t s = 0; s + 1 < splits.size(); ++s) {
+            double sa0 = splits[s].first, sa1 = splits[s + 1].first;
+            double sb0 = splits[s].second, sb1 = splits[s + 1].second;
+            double sec_len = std::max(sa1 - sa0, sb1 - sb0);
+            int n = std::max(1, static_cast<int>(std::ceil(sec_len / 1.8)));
+            for (int i = (s == 0 ? 0 : 1); i <= n; ++i) {
+                double t = static_cast<double>(i) / static_cast<double>(n);
+                Pt pa = sample_polyline_at_arc(rail_a, sa0 + (sa1 - sa0) * t);
+                Pt pb = sample_polyline_at_arc(rail_b, sb0 + (sb1 - sb0) * t);
+                center_pts.push_back({0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y)});
+                left_pts.push_back({pa.x + (pb.x - pa.x) * 0.22, pa.y + (pb.y - pa.y) * 0.22});
+                right_pts.push_back({pb.x + (pa.x - pb.x) * 0.22, pb.y + (pa.y - pb.y) * 0.22});
+            }
+        }
+        if (p.center_walk_underlay && center_pts.size() >= 2) {
+            emit_first_or_move(center_pts.front(), center_pts[1]);
+            for (size_t i = 1; i < center_pts.size(); ++i) {
+                emit_running_segment(out, pen.pos, center_pts[i], 2.0, 0);
+                pen.pos = center_pts[i];
+            }
+            for (size_t i = center_pts.size() - 1; i > 0; --i) {
+                emit_running_segment(out, pen.pos, center_pts[i - 1], 2.0, 0);
+                pen.pos = center_pts[i - 1];
+            }
+        }
+        if (p.contour_underlay && left_pts.size() >= 2) {
+            emit_first_or_move(left_pts.front(), left_pts[1]);
+            for (size_t i = 1; i < left_pts.size(); ++i) {
+                emit_running_segment(out, pen.pos, left_pts[i], 2.0, 0);
+                pen.pos = left_pts[i];
+            }
+            for (size_t i = right_pts.size(); i > 0; --i) {
+                emit_running_segment(out, pen.pos, right_pts[i - 1], 2.0, 0);
+                pen.pos = right_pts[i - 1];
+            }
+        }
+    }
+
+    // 5. Top Satin Zig-Zag across every rung-bounded section
+    double spacing = std::clamp(static_cast<double>(p.zigzag_spacing_mm), 0.2, 2.0);
+    bool side_a = true;
+    bool first_satin_pt = true;
+
+    for (size_t s = 0; s + 1 < splits.size(); ++s) {
+        double sa0 = splits[s].first, sa1 = splits[s + 1].first;
+        double sb0 = splits[s].second, sb1 = splits[s + 1].second;
+        double da = sa1 - sa0;
+        double db = sb1 - sb0;
+        double sec_len = 0.65 * std::max(da, db) + 0.35 * std::min(da, db);
+        int steps = std::max(2, static_cast<int>(std::ceil(sec_len / (spacing * 0.5))));
+
+        int start_i = (s == 0) ? 0 : 1;
+        for (int i = start_i; i <= steps; ++i) {
+            double t = static_cast<double>(i) / static_cast<double>(steps);
+            Pt pa = sample_polyline_at_arc(rail_a, sa0 + da * t);
+            Pt pb = sample_polyline_at_arc(rail_b, sb0 + db * t);
+            apply_pull(pa, pb);
+
+            Pt target = side_a ? pa : pb;
+            Pt other = side_a ? pb : pa;
+            side_a = !side_a;
+
+            if (first_satin_pt) {
+                first_satin_pt = false;
+                if (!p.center_walk_underlay && !p.contour_underlay) {
+                    emit_first_or_move(target, other);
+                } else {
+                    out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Stitch});
+                    pen.pos = target;
+                    pen.has_pen = true;
+                }
+            } else {
+                out.push_back({static_cast<float>(target.x), static_cast<float>(target.y), StitchOp::Stitch});
+                pen.pos = target;
+                pen.has_pen = true;
+            }
+        }
     }
 }
 

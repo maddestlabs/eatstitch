@@ -51,6 +51,11 @@
         var ctxCounter = 0;
         var dragBox = null; // { x0, y0, x1, y1 } in CSS px relative to overlay
         var currentElements = [];
+        var currentProjectId = null;
+        var currentProjectName = 'Untitled Design';
+        var sessionRestored = false;
+        var suppressAutoSave = false;
+        var autoSaveTimer = null;
 
         // ---------------------------------------------------------------------
         // Canvas Sizing (WebGL2/WebGPU + 2D Overlay)
@@ -157,12 +162,14 @@
             });
             currentElements.forEach(function(el) {
                 var btn = document.createElement('button');
+                var displayName = el.label || el.id || 'unnamed';
+                var kindLabel = el.is_group ? ('group · ' + (el.member_count || 1)) : (el.kind || 'fill');
                 btn.className = 'element-item' + (selectedIds[el.id] ? ' selected' : '');
-                btn.title = 'Click to reference #' + el.id + ' in Gemini Chat';
+                btn.title = 'Click to reference ' + displayName + ' in Gemini Chat';
                 btn.innerHTML =
                     '<span class="swatch" style="background:' + (el.color || '#888') + '"></span>' +
-                    '<span class="element-name">' + escapeHtml(el.id || 'unnamed') + '</span>' +
-                    '<span class="element-kind">' + escapeHtml(el.kind || 'fill') + '</span>';
+                    '<span class="element-name">' + escapeHtml(displayName) + '</span>' +
+                    '<span class="element-kind">' + escapeHtml(kindLabel) + '</span>';
                 btn.addEventListener('click', function() {
                     toggleElementContext(el);
                 });
@@ -197,6 +204,15 @@
             document.getElementById('btn-redo').disabled = !canRedo;
 
             refreshElementsList();
+
+            if (!sessionRestored) {
+                sessionRestored = true;
+                if (typeof restoreAutoSavedSession === 'function') {
+                    restoreAutoSavedSession();
+                }
+            } else if (!suppressAutoSave && typeof scheduleAutoSave === 'function') {
+                scheduleAutoSave();
+            }
         }
         window.eatstitchRefreshStats = refreshStats;
 
@@ -237,11 +253,21 @@
 
         // Keyboard shortcuts when canvas is focused
         window.addEventListener('keydown', function(e) {
+            if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 's' || e.key === 'S')) {
+                e.preventDefault();
+                if (typeof quickSaveCurrentProject === 'function') quickSaveCurrentProject();
+                return;
+            }
             if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
             if (e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key === 'v' || e.key === 'V') setToolMode('pan');
             else if (e.key === 's' || e.key === 'S') setToolMode('select');
+            else if (e.key === 't' || e.key === 'T') {
+                if (typeof openFontModal === 'function') openFontModal();
+            }
             else if (e.key === 'Escape') {
+                if (typeof closeFontModal === 'function') closeFontModal();
+                if (typeof closeProjectsModal === 'function') closeProjectsModal();
                 if (toolMode === 'select') setToolMode('pan');
                 else if (pendingContexts.length > 0) {
                     pendingContexts = pendingContexts.filter(function(c) { return c.kind === 'image'; });
@@ -278,6 +304,15 @@
             pendingContexts = pendingContexts.filter(function(c) { return c.uid !== uid; });
             renderContextStrip();
             refreshElementsList();
+
+            if (!sessionRestored) {
+                sessionRestored = true;
+                if (typeof restoreAutoSavedSession === 'function') {
+                    restoreAutoSavedSession();
+                }
+            } else if (!suppressAutoSave && typeof scheduleAutoSave === 'function') {
+                scheduleAutoSave();
+            }
         }
 
         function toggleElementContext(el) {
@@ -291,9 +326,10 @@
             var dims = (el.width_mm && el.height_mm)
                 ? (' · ' + el.width_mm.toFixed(1) + '×' + el.height_mm.toFixed(1) + ' mm')
                 : '';
+            var chipName = el.label ? el.label : ('#' + el.id);
             addContextItem({
                 kind: 'element',
-                label: '#' + el.id + ' (' + el.kind + dims + ')',
+                label: chipName + ' (' + el.kind + dims + ')',
                 data: el
             });
         }
@@ -633,10 +669,49 @@
             reader.readAsDataURL(file);
         }
 
+        function deriveProjectNameFromFile(filename) {
+            var base = String(filename || '').replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '').trim();
+            return base || 'Untitled Design';
+        }
+
+        function detectEmbroideryFormat(filename, bytes) {
+            var lower = String(filename || '').toLowerCase();
+            if (lower.endsWith('.svg')) return 'svg';
+            if (lower.endsWith('.pes') || lower.endsWith('.pec')) return 'pes';
+            // Fallback to magic header sniffing (useful on iOS when extensions are missing/altered)
+            if (bytes && bytes.length >= 4) {
+                var h0 = bytes[0], h1 = bytes[1], h2 = bytes[2], h3 = bytes[3];
+                if (h0 === 0x23 && h1 === 0x50 && h2 === 0x45 && (h3 === 0x53 || h3 === 0x43)) {
+                    return 'pes'; // #PES or #PEC
+                }
+                var headLen = Math.min(bytes.length, 512);
+                var headStr = '';
+                for (var i = 0; i < headLen; i++) headStr += String.fromCharCode(bytes[i]);
+                if (/<svg[\s>]/i.test(headStr) || /<\?xml/i.test(headStr)) {
+                    return 'svg';
+                }
+            }
+            return null;
+        }
+
+        function loadEmbroideryBytes(bytes, format) {
+            var M = window.Module;
+            if (!M || !bytes || bytes.length === 0) return false;
+            var ptr = M._malloc(bytes.length);
+            M.HEAPU8.set(bytes, ptr);
+            var ok = (format === 'svg')
+                ? M._eatstitch_load_svg_from_web(ptr, bytes.length)
+                : M._eatstitch_load_pes_from_web(ptr, bytes.length);
+            M._free(ptr);
+            return !!ok;
+        }
+
         function loadFileObject(f, preferAttachChat) {
             if (!f) return;
-            var lower = f.name.toLowerCase();
-            if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp')) {
+            var lower = (f.name || '').toLowerCase();
+            var isRasterImg = lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp') ||
+                (f.type && f.type.indexOf('image/') === 0 && !lower.endsWith('.svg') && f.type !== 'image/svg+xml');
+            if (isRasterImg) {
                 if (preferAttachChat) {
                     attachImageFileToChat(f);
                     return;
@@ -646,24 +721,30 @@
                 appendNotice('Attached "' + f.name + '" to chat — prompt Gemini with it or click Trace on the chip.');
                 return;
             }
-            var isSvg = lower.endsWith('.svg');
             var M = window.Module;
             if (!M) return;
             f.arrayBuffer().then(function(buf) {
                 var bytes = new Uint8Array(buf);
-                var ptr = M._malloc(bytes.length);
-                M.HEAPU8.set(bytes, ptr);
-                var ok = isSvg
-                    ? M._eatstitch_load_svg_from_web(ptr, bytes.length)
-                    : M._eatstitch_load_pes_from_web(ptr, bytes.length);
-                M._free(ptr);
+                var format = detectEmbroideryFormat(f.name, bytes);
+                if (!format) {
+                    appendError('Unsupported file "' + (f.name || 'file') + '". Please choose a .svg, .pes, .pec, or PNG/JPG/WEBP image.');
+                    return;
+                }
+                var ok = loadEmbroideryBytes(bytes, format);
                 if (ok) {
+                    currentProjectId = null;
+                    currentProjectName = deriveProjectNameFromFile(f.name);
                     pendingContexts = pendingContexts.filter(function(c) { return c.kind === 'image'; });
                     renderContextStrip();
                     document.getElementById('sim-slider').value = 1000;
                     document.getElementById('sim-pct').textContent = '100%';
                     refreshStats();
+                    appendNotice('Opened "' + f.name + '" (' + format.toUpperCase() + ').');
+                } else {
+                    appendError('Could not load "' + (f.name || 'file') + '" as a valid ' + format.toUpperCase() + ' embroidery file.');
                 }
+            }).catch(function(err) {
+                appendError('Failed to read file: ' + (err && err.message ? err.message : String(err)));
             });
         }
 
@@ -789,27 +870,55 @@
             if (window.Module && window.Module._eatstitch_set_sim_progress) window.Module._eatstitch_set_sim_progress(v);
         });
 
+        function isIOSDevice() {
+            var ua = navigator.userAgent || '';
+            return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        }
+
+        function sanitizeExportStem(name) {
+            var s = String(name || 'eatstitch_design').trim().replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+            return s || 'eatstitch_design';
+        }
+
         function triggerDownload(ptr, sz, filename, mime) {
             if (!ptr || sz <= 0 || !window.Module) return;
             var copy = new Uint8Array(window.Module.HEAPU8.subarray(ptr, ptr + sz));
-            var url = URL.createObjectURL(new Blob([copy], { type: mime }));
-            var a = document.createElement('a');
-            a.href = url;
-            a.download = filename;
-            a.click();
-            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+            var fallbackDownload = function() {
+                var url = URL.createObjectURL(new Blob([copy], { type: mime }));
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                a.click();
+                setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+            };
+            // On iOS/iPadOS, prefer the native Share sheet ("Save to Files", AirDrop, Artspira) when supported
+            if (isIOSDevice() && navigator.share && typeof File === 'function') {
+                try {
+                    var shareFile = new File([copy], filename, { type: mime });
+                    if (!navigator.canShare || navigator.canShare({ files: [shareFile] })) {
+                        navigator.share({ files: [shareFile], title: filename }).catch(function(err) {
+                            if (err && err.name === 'AbortError') return;
+                            fallbackDownload();
+                        });
+                        return;
+                    }
+                } catch (_) {
+                    // Fall through to standard blob download
+                }
+            }
+            fallbackDownload();
         }
         document.getElementById('btn-export-pes').addEventListener('click', function() {
             var M = window.Module;
             if (!M || !M._eatstitch_export_pes_size) return;
             var sz = M._eatstitch_export_pes_size();
-            triggerDownload(M._eatstitch_export_pes_data(), sz, 'eatstitch_design.pes', 'application/octet-stream');
+            triggerDownload(M._eatstitch_export_pes_data(), sz, sanitizeExportStem(currentProjectName) + '.pes', 'application/octet-stream');
         });
         document.getElementById('btn-save-svg').addEventListener('click', function() {
             var M = window.Module;
             if (!M || !M._eatstitch_export_svg_size) return;
             var sz = M._eatstitch_export_svg_size();
-            triggerDownload(M._eatstitch_export_svg_data(), sz, 'eatstitch_design.svg', 'image/svg+xml');
+            triggerDownload(M._eatstitch_export_svg_data(), sz, sanitizeExportStem(currentProjectName) + '.svg', 'image/svg+xml');
         });
 
         // iPadOS Touch Pan & Pinch-Zoom on Canvas (when in Pan mode)
@@ -865,17 +974,30 @@
 
         var SYSTEM_INSTRUCTION =
             'You are Eatstitch Copilot, an expert machine embroidery digitizer for Brother sewing/embroidery machines. ' +
-            'You operate on the live Ink/Stitch-compatible vector SVG document via the provided function tools, AND you have a `generate_concept_art` tool powered by Nano Banana for flat-color embroidery illustration. ' +
-            'ROUTING RULE (CRITICAL): Whenever the user asks to draw, illustrate, design, create, or generate artwork, animals, characters, mascots, flowers, logos, emblems, patches, or visual scenes — OR asks to visually edit/refine a previous concept image — ALWAYS call `generate_concept_art`! NEVER try to assemble illustrations out of primitive `add_shape`/`add_path` polygons. ' +
-            'Use SVG stitch tools (`set_stitch_params`, `set_thread_color`, `delete_elements`, `transform_elements`, `fit_to_hoop`, `optimize_stitch_order`, `add_border`, `add_text`, `add_shape`) for editing existing stitches, adding simple borders/text, fixing jumps, or adjusting stitch density/underlay. ' +
+            'You operate on the live Ink/Stitch-compatible vector SVG document via the provided function tools, AND you have a `generate_concept_art` tool powered by Nano Banana for flat-color embroidery illustration and stylized typography. ' +
+            'ROUTING RULE (CRITICAL): Whenever the user asks to draw, illustrate, design, create, or generate artwork, animals, characters, mascots, flowers, logos, emblems, patches, or visual scenes — ' +
+            'OR asks for stylized, decorative, artistic, or custom-font lettering/typography (e.g. handwritten, sketchy, Olde English, frosty/icy, graffiti, bubbly, ornate drop caps, or graphical text effects) — ' +
+            'OR asks to visually edit/refine a previous concept image — ALWAYS call `generate_concept_art`! NEVER try to assemble illustrations or stylized fonts out of primitive `add_shape`/`add_path`/`add_text` calls. ' +
+            'Use SVG stitch tools (`set_stitch_params`, `set_thread_color`, `delete_elements`, `transform_elements`, `fit_to_hoop`, `optimize_stitch_order`, `add_border`, `add_text`, `add_shape`) for editing existing stitches, adding plain/clean standard utility lettering or simple borders, fixing jumps, or adjusting stitch density/underlay. ' +
             'The user may attach specific selected stitch elements (by ID), highlighted canvas regions (with mm bounds and cropped previews), ' +
             'jump stitches, or reference images — always honor those exact references! ' +
             'Always call get_document_summary or diagnose_design first when unsure about existing element IDs or hoop dimensions. ' +
             'Keep stitch physics safe: avoid dense fills under 0.18 mm row spacing, keep designs inside the active hoop, ' +
             'and summarize changes concisely in millimeters and stitch counts.';
 
+        var EMBROIDERY_STYLE_GUARDRAILS =
+            'STRICT EMBROIDERY PATCH REQUIREMENTS: bold flat-color 2D vector enamel-pin / embroidered patch artwork; ' +
+            'use at most 5 solid flat thread colors with sharp crisp edges and chunky stitchable shapes (thick bold strokes, no thin hairlines, no tiny speckles or dust); ' +
+            'pure solid white background (#FFFFFF) with generous margin around the centered subject; ' +
+            'if typography or lettering is included, render it with bold thick readable strokes suitable for machine embroidery; ' +
+            'NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture.';
+
+        var DEFAULT_COMPOSER_PLACEHOLDER = 'Ask Gemini to edit stitches, drop an image, or select an area with 🎯...';
+        var FORCE_ART_COMPOSER_PLACEHOLDER = '🎨 Nano Banana mode (one-shot): describe artwork or stylized text edit...';
+
         var settingsEl = document.getElementById('chat-settings');
         var messagesEl = document.getElementById('chat-messages');
+        var composerBox = document.getElementById('composer-box');
         var inputEl = document.getElementById('chat-input');
         var sendBtn = document.getElementById('btn-chat-send');
         var keyDot = document.getElementById('chat-key-dot');
@@ -886,6 +1008,7 @@
         var imageModelSel = document.getElementById('sel-gemini-image-model');
         var visionChk = document.getElementById('chk-gemini-vision');
         var visionPillBtn = document.getElementById('btn-toggle-vision');
+        var forceArtPillBtn = document.getElementById('btn-force-art');
         var addMenu = document.getElementById('add-context-menu');
 
         var chatHistory = [];
@@ -893,6 +1016,7 @@
         var lastConceptImage = null;
         var busy = false;
         var visionEnabled = false;
+        var forceArtNext = false;
 
         function populateModelSelects(models, activeModel) {
             var list = Array.isArray(models) && models.length > 0 ? models.slice() : DEFAULT_MODELS.slice();
@@ -942,6 +1066,18 @@
             if (visionPillBtn) visionPillBtn.classList.toggle('active', visionEnabled);
         }
 
+        function syncForceArtUI(val) {
+            forceArtNext = !!val;
+            if (forceArtPillBtn) {
+                forceArtPillBtn.classList.toggle('active', forceArtNext);
+                forceArtPillBtn.setAttribute('aria-pressed', forceArtNext ? 'true' : 'false');
+            }
+            if (composerBox) composerBox.classList.toggle('force-art-active', forceArtNext);
+            if (inputEl) {
+                inputEl.placeholder = forceArtNext ? FORCE_ART_COMPOSER_PLACEHOLDER : DEFAULT_COMPOSER_PLACEHOLDER;
+            }
+        }
+
         function loadPrefs() {
             var k = localStorage.getItem(KEY_STORAGE) || '';
             var m = localStorage.getItem(MODEL_STORAGE) || 'gemini-2.5-flash';
@@ -969,6 +1105,13 @@
             syncVisionUI(!visionEnabled);
             localStorage.setItem(VISION_STORAGE, visionEnabled ? '1' : '0');
         });
+
+        if (forceArtPillBtn) {
+            forceArtPillBtn.addEventListener('click', function() {
+                syncForceArtUI(!forceArtNext);
+                if (forceArtNext && inputEl) inputEl.focus();
+            });
+        }
 
         // Auto-grow composer textarea
         inputEl.addEventListener('input', function() {
@@ -1022,10 +1165,28 @@
         });
 
         // Message UI Helpers
-        function appendNotice(text) {
+        function appendNotice(text, opts) {
             var div = document.createElement('div');
             div.className = 'chat-notice';
-            div.textContent = text;
+            var span = document.createElement('span');
+            span.textContent = text;
+            div.appendChild(span);
+            if (opts && typeof opts.revertToDepth === 'number') {
+                var btnRev = document.createElement('button');
+                btnRev.className = 'notice-revert-btn';
+                btnRev.textContent = '↺ Revert';
+                btnRev.title = 'Revert design back to before this action';
+                btnRev.addEventListener('click', function() {
+                    var M = window.Module;
+                    if (M && M._eatstitch_api_rollback_to_depth) {
+                        M._eatstitch_api_rollback_to_depth(opts.revertToDepth);
+                        refreshStats();
+                        btnRev.remove();
+                        span.textContent = text + ' (reverted)';
+                    }
+                });
+                div.appendChild(btnRev);
+            }
             messagesEl.appendChild(div);
             messagesEl.scrollTop = messagesEl.scrollHeight;
             return div;
@@ -1277,16 +1438,17 @@
             decls.push({
                 name: 'generate_concept_art',
                 description:
-                    'Generate or visually refine flat-color 2D embroidery concept artwork using the Nano Banana image model, ' +
-                    'and show it to the user with Trace to Stitches & Trace + AI Digitize buttons. ' +
-                    'ALWAYS use this instead of add_shape/add_path whenever the user asks to draw, illustrate, create, or design ' +
-                    'artwork, animals, characters, mascots, flowers, logos, emblems, or patches, or to visually edit the previous concept image.',
+                    'Generate or visually refine flat-color 2D embroidery concept artwork or stylized typography using the Nano Banana image model, ' +
+                    'and show it to the user with Trace to Stitches, Append to Design, & Trace + AI Digitize buttons. ' +
+                    'ALWAYS use this instead of add_shape/add_path/add_text whenever the user asks to draw, illustrate, create, or design ' +
+                    'artwork, animals, characters, mascots, flowers, logos, emblems, patches, or stylized/handwritten/custom-font/graphical text, ' +
+                    'or to visually edit the previous concept image.',
                 parameters: {
                     type: 'OBJECT',
                     properties: {
                         prompt: {
                             type: 'STRING',
-                            description: 'Detailed visual description of the flat-color embroidery artwork to generate, or the visual edit to apply.'
+                            description: 'Detailed visual description of the flat-color embroidery artwork or stylized lettering to generate, or the visual edit to apply.'
                         },
                         refine_previous: {
                             type: 'BOOLEAN',
@@ -1294,6 +1456,29 @@
                         }
                     },
                     required: ['prompt']
+                }
+            });
+            decls.push({
+                name: 'add_inkstitch_font_text',
+                description:
+                    'Insert crisp pre-digitized Ink/Stitch satin or running-stitch embroidery lettering using a real bundled font pack. ' +
+                    'Use this for clean satin names, monograms, small lettering (5–25 mm), serif/script/handwritten embroidery fonts. ' +
+                    'Available font_id values: "small_font" (tiny satin 4–15 mm), "geneva_simple" (clean sans satin 10–20 mm), ' +
+                    '"violin_serif" (condensed serif satin 22–34 mm), "learning_curve" (running-stitch script 14–32 mm), ' +
+                    '"emilio_20" (bold uppercase display monogram satin 34–68 mm), "chicken_scratch" (handwritten satin 18–28 mm).',
+                parameters: {
+                    type: 'OBJECT',
+                    properties: {
+                        font_id: {
+                            type: 'STRING',
+                            description: 'One of: small_font, geneva_simple, violin_serif, learning_curve, emilio_20, chicken_scratch'
+                        },
+                        text: { type: 'STRING', description: 'Exact lettering text to embroider.' },
+                        height_mm: { type: 'NUMBER', description: 'Target letter height in physical mm.' },
+                        color: { type: 'STRING', description: 'Thread color hex (#RRGGBB) or Brother thread name.' },
+                        over_element_id: { type: 'STRING', description: 'Optional element ID to center the text over.' }
+                    },
+                    required: ['font_id', 'text']
                 }
             });
             return decls;
@@ -1335,18 +1520,42 @@
             var btnTrace = document.createElement('button');
             btnTrace.textContent = 'Trace to Stitches';
             btnTrace.addEventListener('click', function() {
+                var M = window.Module;
+                var beforeDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : 0;
                 var res = traceImageToStitches(img, {
                     max_colors: parseInt(colorSel.value, 10) || 5,
                     doc_name: 'Nano Banana Concept'
                 });
                 if (res.ok) {
                     appendNotice('Traced ' + (res.created_ids ? res.created_ids.length : 0) +
-                        ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches.');
+                        ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' stitches.',
+                        { revertToDepth: beforeDepth });
                 } else {
                     appendError('Trace failed: ' + (res.error || 'Unknown error'));
                 }
             });
             actions.appendChild(btnTrace);
+
+            var btnAppend = document.createElement('button');
+            btnAppend.textContent = 'Append to Design';
+            btnAppend.title = 'Trace and layer onto the current design without replacing existing stitches';
+            btnAppend.addEventListener('click', function() {
+                var M = window.Module;
+                var beforeDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : 0;
+                var res = traceImageToStitches(img, {
+                    max_colors: parseInt(colorSel.value, 10) || 5,
+                    append_to_existing: true,
+                    doc_name: 'Nano Banana Overlay'
+                });
+                if (res.ok) {
+                    appendNotice('Appended ' + (res.created_ids ? res.created_ids.length : 0) +
+                        ' layers · ' + (res.stats ? res.stats.stitch_count : 0) + ' total stitches.',
+                        { revertToDepth: beforeDepth });
+                } else {
+                    appendError('Append trace failed: ' + (res.error || 'Unknown error'));
+                }
+            });
+            actions.appendChild(btnAppend);
 
             var btnDigitize = document.createElement('button');
             btnDigitize.className = 'btn-accent';
@@ -1387,33 +1596,39 @@
             messagesEl.scrollTop = messagesEl.scrollHeight;
         }
 
-        async function runConceptArtTool(artPrompt, refinePrevious, attachedImages, key) {
+        function buildEmbroideryArtPrompt(artPrompt, mode) {
+            if (mode === 'attached') {
+                return 'Create bold flat-color 2D vector embroidery concept artwork based on the attached image(s): ' +
+                    artPrompt + '. ' + EMBROIDERY_STYLE_GUARDRAILS;
+            }
+            if (mode === 'canvas') {
+                return 'Based on the current embroidery design shown in the attached canvas snapshot, apply this visual edit: ' +
+                    artPrompt + '. Output ONLY the clean flat-color 2D vector embroidery artwork on a pure solid white background (#FFFFFF) — ' +
+                    'do NOT include the dark app viewport, background grid, or hoop ring. ' + EMBROIDERY_STYLE_GUARDRAILS;
+            }
+            if (mode === 'refine') {
+                return 'Edit this flat-color embroidery concept artwork: ' + artPrompt + '. ' + EMBROIDERY_STYLE_GUARDRAILS;
+            }
+            return 'Bold flat-color 2D vector embroidery patch artwork of: ' + artPrompt + '. ' + EMBROIDERY_STYLE_GUARDRAILS;
+        }
+
+        async function runConceptArtTool(artPrompt, refinePrevious, attachedImages, key, extraOpts) {
+            var opts = extraOpts || {};
             var imageModel = imageModelSel.value || localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
             var parts = [];
             if (attachedImages && attachedImages.length > 0) {
                 attachedImages.forEach(function(att) {
                     parts.push({ inlineData: { mimeType: att.data.mimeType, data: att.data.base64 } });
                 });
-                parts.push({
-                    text: 'Create flat-color embroidery concept artwork based on the attached image(s): ' + artPrompt +
-                        '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), ' +
-                        'bold simple shapes, NO gradients, NO shading, NO drop shadows, NO 3D thread texture.'
-                });
+                parts.push({ text: buildEmbroideryArtPrompt(artPrompt, 'attached') });
+            } else if (opts.canvasRef && opts.canvasRef.base64) {
+                parts.push({ inlineData: { mimeType: opts.canvasRef.mimeType || 'image/jpeg', data: opts.canvasRef.base64 } });
+                parts.push({ text: buildEmbroideryArtPrompt(artPrompt, 'canvas') });
             } else if (refinePrevious && lastConceptImage) {
                 parts.push({ inlineData: { mimeType: lastConceptImage.mimeType, data: lastConceptImage.base64 } });
-                parts.push({
-                    text: 'Edit this flat-color embroidery concept artwork: ' + artPrompt +
-                        '. Keep flat solid colors (max 5 colors), pure solid white background (#FFFFFF), ' +
-                        'bold simple shapes, NO gradients, NO shading, NO drop shadows, NO 3D thread texture.'
-                });
+                parts.push({ text: buildEmbroideryArtPrompt(artPrompt, 'refine') });
             } else {
-                parts.push({
-                    text: 'Flat 2D vector enamel-pin / screenprint emblem artwork of: ' + artPrompt +
-                        '. STRICT REQUIREMENTS for clean embroidery tracing: use at most 5 solid flat colors with sharp crisp edges; ' +
-                        'pure solid white background (#FFFFFF) with generous margin around the centered subject; ' +
-                        'bold simple shapes (no tiny speckles or thin hairlines); ' +
-                        'NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless requested.'
-                });
+                parts.push({ text: buildEmbroideryArtPrompt(artPrompt, 'fresh') });
             }
 
             var endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -1469,6 +1684,8 @@
             }
 
             var activeModel = getActiveMessageModel();
+            var useForceArt = forceArtNext;
+            if (forceArtNext) syncForceArtUI(false);
             var attachedNow = pendingContexts.slice();
             var attachedImages = attachedNow.filter(function(c) { return c.kind === 'image'; });
             var displayPrompt = text || 'Please inspect the attached context.';
@@ -1480,12 +1697,66 @@
             renderContextStrip();
             refreshElementsList();
 
-            var userTurnEl = appendUserTurn(displayPrompt, attachedNow);
-            var assistantUI = createAssistantTurn(activeModel);
+            var userTurnEl = appendUserTurn((useForceArt ? '🎨 ' : '') + displayPrompt, attachedNow);
+            var imageModelName = imageModelSel.value || localStorage.getItem(IMAGE_MODEL_STORAGE) || 'gemini-2.5-flash-image';
+            var assistantUI = createAssistantTurn(useForceArt ? imageModelName : activeModel);
             turnRecords.push(userTurnEl, assistantUI.turnEl);
 
             busy = true;
             sendBtn.disabled = true;
+
+            // One-shot Forced Nano Banana mode: bypass text-tool routing and call image model directly
+            if (useForceArt) {
+                var MForce = window.Module;
+                var beforeDepthForce = (MForce && MForce._eatstitch_api_undo_depth) ? MForce._eatstitch_api_undo_depth() : 0;
+                var historyLenForce = chatHistory.length;
+                try {
+                    assistantUI.bubbleEl.textContent = 'Generating flat-color embroidery artwork via Nano Banana...';
+                    var regionRefs = attachedNow
+                        .filter(function(c) { return c.kind === 'region' && c.data && c.data.snapshot && c.data.snapshot.base64; })
+                        .map(function(c) { return { data: c.data.snapshot }; });
+                    var directImages = attachedImages.length > 0 ? attachedImages : regionRefs;
+                    var hasElementsSelected = attachedNow.some(function(c) { return c.kind === 'element'; });
+                    var looksLikeEdit = /\b(change|edit|make|replace|turn|restyle|restylize|update|modify|convert|add|remove|swap|frost|icy|handwritten|sketchy|olde?\s+english)\b/i.test(displayPrompt);
+                    var canvasRef = null;
+                    if (directImages.length === 0 && !lastConceptImage && (visionEnabled || hasElementsSelected || looksLikeEdit)) {
+                        var snapB64 = captureCanvasBase64();
+                        if (snapB64) canvasRef = { mimeType: 'image/jpeg', base64: snapB64 };
+                    }
+                    var artRes = await runConceptArtTool(
+                        displayPrompt,
+                        !!lastConceptImage && directImages.length === 0,
+                        directImages,
+                        key,
+                        { canvasRef: canvasRef }
+                    );
+                    assistantUI.addToolLog('nano_banana (forced)' + (artRes.ok ? ' ✓' : ' ✗'));
+                    if (!artRes.ok) {
+                        throw new Error(artRes.error || 'Nano Banana image generation failed.');
+                    }
+                    var forceReply = 'Generated flat-color embroidery concept via Nano Banana — use Trace to Stitches, Append to Design, or Trace + AI Digitize above.';
+                    chatHistory.push({ role: 'user', parts: [{ text: '[Forced Nano Banana visual request] ' + displayPrompt }] });
+                    chatHistory.push({ role: 'model', parts: [{ text: forceReply }] });
+                    assistantUI.attachRollback({
+                        userTurnEl: userTurnEl,
+                        beforeDepth: beforeDepthForce,
+                        mutatedDesign: false,
+                        prevConceptImage: prevConceptSnapshot,
+                        historyLenBefore: historyLenForce,
+                        promptText: text
+                    });
+                    assistantUI.bubbleEl.textContent = forceReply;
+                } catch (err) {
+                    chatHistory = chatHistory.slice(0, historyLenForce);
+                    assistantUI.turnEl.remove();
+                    appendError('Nano Banana error: ' + (err && err.message ? err.message : String(err)));
+                } finally {
+                    busy = false;
+                    sendBtn.disabled = false;
+                    messagesEl.scrollTop = messagesEl.scrollHeight;
+                }
+                return;
+            }
 
             // Build structured context preamble + multimodal image parts from attached chips
             var contextLines = [];
@@ -1641,6 +1912,21 @@
                                 );
                                 if (parsedRes.ok) generatedArtThisTurn = true;
                                 assistantUI.addToolLog('generate_concept_art' + (parsedRes.ok ? ' ✓' : ' ✗'));
+                            } else if (fc.name === 'add_inkstitch_font_text') {
+                                assistantUI.bubbleEl.textContent = 'Loading Ink/Stitch font glyphs...';
+                                var fArgs = fc.args || {};
+                                parsedRes = await insertInkstitchFontText(
+                                    fArgs.font_id || 'geneva_simple',
+                                    {
+                                        text: fArgs.text || '',
+                                        height_mm: fArgs.height_mm || 14,
+                                        color: fArgs.color || '#1e3a8a',
+                                        over_element_id: fArgs.over_element_id || '',
+                                        id_prefix: 'font_' + (fArgs.font_id || 'text')
+                                    }
+                                );
+                                var fInfo = parsedRes.stats ? (' · ' + parsedRes.stats.stitch_count + ' stitches') : '';
+                                assistantUI.addToolLog('add_inkstitch_font_text (' + (fArgs.font_id || 'geneva_simple') + ')' + (parsedRes.ok ? ' ✓' : ' ✗') + fInfo);
                             } else {
                                 var rawRes = M.ccall('eatstitch_api_call', 'string', ['string', 'string'],
                                     [fc.name, JSON.stringify(fc.args || {})]);
@@ -1700,6 +1986,755 @@
         }
 
         sendBtn.addEventListener('click', function() { sendCurrentPrompt(false); });
+
+        // ---------------------------------------------------------------------
+        // 4. Ink/Stitch Pre-Digitized Font Studio (Live Visual Font Picker)
+        // ---------------------------------------------------------------------
+        var fontModal = document.getElementById('font-modal');
+        var fontToolBtn = document.getElementById('tool-fonts');
+        var fontCloseBtn = document.getElementById('btn-font-close');
+        var fontTextInp = document.getElementById('inp-font-text');
+        var fontHeightInp = document.getElementById('inp-font-height');
+        var fontHeightVal = document.getElementById('val-font-height');
+        var fontColorInp = document.getElementById('inp-font-color');
+        var fontReplaceChk = document.getElementById('chk-font-replace');
+        var fontGalleryEl = document.getElementById('font-gallery');
+
+        var fontBaseUrl = './fonts/';
+        var fontManifest = null;
+        var fontCache = {};
+
+        async function loadFontManifest() {
+            if (fontManifest) return fontManifest;
+            var candidates = ['./fonts/', '../fonts/'];
+            for (var i = 0; i < candidates.length; i++) {
+                try {
+                    var resp = await fetch(candidates[i] + 'manifest.json');
+                    if (resp.ok) {
+                        fontManifest = await resp.json();
+                        fontBaseUrl = candidates[i];
+                        return fontManifest;
+                    }
+                } catch (_) {}
+            }
+            throw new Error('Could not load Ink/Stitch font manifest (./fonts/manifest.json).');
+        }
+
+        function parseFontGlyphsForPreview(rawSvg) {
+            var parser = new DOMParser();
+            var doc = parser.parseFromString(rawSvg, 'image/svg+xml');
+            var glyphs = {};
+            var allGroups = doc.getElementsByTagName('g');
+            for (var i = 0; i < allGroups.length; i++) {
+                var g = allGroups[i];
+                var lbl = g.getAttribute('inkscape:label') || g.getAttributeNS('http://www.inkscape.org/namespaces/inkscape', 'label') || '';
+                if (lbl.indexOf('GlyphLayer-') === 0 && lbl.length > 11) {
+                    var ch = lbl.slice(11);
+                    var paths = [];
+                    var pNodes = g.getElementsByTagName('path');
+                    for (var j = 0; j < pNodes.length; j++) {
+                        var pn = pNodes[j];
+                        var d = pn.getAttribute('d');
+                        if (!d) continue;
+                        var st = (pn.getAttribute('style') || '').toLowerCase();
+                        var isSatin = (pn.getAttribute('inkstitch:satin_column') ||
+                            pn.getAttributeNS('http://inkstitch.org/namespace', 'satin_column') || '').toLowerCase() === 'true';
+                        var isDashed = st.indexOf('stroke-dasharray') >= 0 && st.indexOf('stroke-dasharray:none') < 0 && st.indexOf('stroke-dasharray: none') < 0;
+                        paths.push({ d: d, isSatin: isSatin, isDashed: isDashed });
+                    }
+                    glyphs[ch] = paths;
+                }
+            }
+            return glyphs;
+        }
+
+        async function loadFontPackage(fontId) {
+            if (fontCache[fontId]) return fontCache[fontId];
+            await loadFontManifest();
+            var entry = (fontManifest || []).find(function(f) { return f.id === fontId; });
+            var svgName = (entry && entry.svg) ? entry.svg : 'ltr.svg';
+            var results = await Promise.all([
+                fetch(fontBaseUrl + fontId + '/font.json'),
+                fetch(fontBaseUrl + fontId + '/' + svgName)
+            ]);
+            if (!results[0].ok || !results[1].ok) {
+                throw new Error('Failed to load Ink/Stitch font "' + fontId + '".');
+            }
+            var rawJson = await results[0].text();
+            var rawSvg = await results[1].text();
+            var meta = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
+            var pkg = {
+                id: fontId,
+                entry: entry || { id: fontId, name: meta.name || fontId },
+                meta: meta,
+                rawJson: rawJson,
+                rawSvg: rawSvg,
+                glyphs: parseFontGlyphsForPreview(rawSvg)
+            };
+            fontCache[fontId] = pkg;
+            return pkg;
+        }
+
+        async function insertInkstitchFontText(fontId, opts) {
+            var M = window.Module;
+            if (!M || !M._eatstitch_add_inkstitch_text) {
+                return { ok: false, error: 'Ink/Stitch font engine is not ready yet.' };
+            }
+            try {
+                var pkg = await loadFontPackage(fontId);
+                var raw = M.ccall('eatstitch_add_inkstitch_text', 'string',
+                    ['string', 'string', 'string'],
+                    [pkg.rawJson, pkg.rawSvg, JSON.stringify(opts || {})]);
+                var res = {};
+                try { res = JSON.parse(raw); } catch (_) { res = { ok: false, error: raw }; }
+                if (res.ok) {
+                    document.getElementById('sim-slider').value = 1000;
+                    document.getElementById('sim-pct').textContent = '100%';
+                    refreshStats();
+                }
+                return res;
+            } catch (err) {
+                return { ok: false, error: err && err.message ? err.message : String(err) };
+            }
+        }
+
+        function renderFontPreviewInto(container, pkg, rawText, colorHex) {
+            var meta = pkg.meta || {};
+            var text = (rawText || '').trim() || 'Hello!';
+            if (meta.letter_case === 'upper') text = text.toUpperCase();
+            else if (meta.letter_case === 'lower') text = text.toLowerCase();
+
+            var advMap = meta.horiz_adv_x || {};
+            var kernMap = meta.kerning_pairs || {};
+            var defAdv = meta.horiz_adv_x_default || 30;
+            var spAdv = meta.horiz_adv_x_space || 25;
+            var leading = meta.leading || 60;
+
+            var ns = 'http://www.w3.org/2000/svg';
+            var svg = document.createElementNS(ns, 'svg');
+            svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+            var rootG = document.createElementNS(ns, 'g');
+            svg.appendChild(rootG);
+
+            var chars = Array.from(text);
+            var cx = 0;
+            var cy = 0;
+            var prev = '';
+            var strokeW = Math.max(1.2, (meta.size || 15) * 0.14);
+
+            for (var i = 0; i < chars.length; i++) {
+                var ch = chars[i];
+                if (ch === '\n') { cx = 0; cy += leading; prev = ''; continue; }
+                if (ch === ' ') { cx += spAdv; prev = ''; continue; }
+                if (prev) {
+                    var kVal = kernMap[prev + ' ' + ch];
+                    if (typeof kVal === 'number') cx -= kVal;
+                }
+                var glyphPaths = pkg.glyphs[ch];
+                if (!glyphPaths && ch.length === 1) {
+                    var alt = (ch === ch.toUpperCase()) ? ch.toLowerCase() : ch.toUpperCase();
+                    glyphPaths = pkg.glyphs[alt];
+                }
+                if (glyphPaths && glyphPaths.length > 0) {
+                    var gg = document.createElementNS(ns, 'g');
+                    gg.setAttribute('transform', 'translate(' + cx.toFixed(2) + ',' + cy.toFixed(2) + ')');
+                    for (var j = 0; j < glyphPaths.length; j++) {
+                        var gp = glyphPaths[j];
+                        if (gp.isDashed && !gp.isSatin) continue;
+                        var pEl = document.createElementNS(ns, 'path');
+                        pEl.setAttribute('d', gp.d);
+                        pEl.setAttribute('fill', 'none');
+                        pEl.setAttribute('stroke', colorHex);
+                        pEl.setAttribute('stroke-width', gp.isSatin ? (strokeW * 1.15).toFixed(2) : strokeW.toFixed(2));
+                        pEl.setAttribute('stroke-linecap', 'round');
+                        pEl.setAttribute('stroke-linejoin', 'round');
+                        gg.appendChild(pEl);
+                    }
+                    rootG.appendChild(gg);
+                }
+                cx += (typeof advMap[ch] === 'number') ? advMap[ch] : defAdv;
+                prev = ch;
+            }
+
+            container.innerHTML = '';
+            container.appendChild(svg);
+            try {
+                var bb = rootG.getBBox();
+                if (bb && bb.width > 0.1 && bb.height > 0.1) {
+                    var pad = Math.max(bb.width, bb.height) * 0.08 + strokeW * 1.5;
+                    svg.setAttribute('viewBox',
+                        (bb.x - pad).toFixed(2) + ' ' +
+                        (bb.y - pad).toFixed(2) + ' ' +
+                        (bb.width + pad * 2).toFixed(2) + ' ' +
+                        (bb.height + pad * 2).toFixed(2));
+                }
+            } catch (_) {}
+        }
+
+        function refreshFontGalleryPreviews() {
+            if (!fontGalleryEl || !fontManifest) return;
+            var text = fontTextInp ? fontTextInp.value : 'Hello!';
+            var hMm = fontHeightInp ? (parseFloat(fontHeightInp.value) || 14) : 14;
+            var colorHex = fontColorInp ? fontColorInp.value : '#1e3a8a';
+            if (fontHeightVal) fontHeightVal.textContent = hMm + ' mm';
+
+            fontManifest.forEach(function(item) {
+                var card = fontGalleryEl.querySelector('.font-card[data-font-id="' + item.id + '"]');
+                if (!card) return;
+                var badge = card.querySelector('.font-badge');
+                if (badge) {
+                    var inRange = (hMm >= item.min_mm - 0.5 && hMm <= item.max_mm + 0.5);
+                    badge.className = 'font-badge ' + (inRange ? 'ok' : 'warn');
+                    badge.textContent = inRange
+                        ? ('✓ Ideal (' + item.min_mm + '–' + item.max_mm + ' mm)')
+                        : ('Best ' + item.min_mm + '–' + item.max_mm + ' mm');
+                }
+                var previewBox = card.querySelector('.font-preview-box');
+                if (previewBox && fontCache[item.id]) {
+                    renderFontPreviewInto(previewBox, fontCache[item.id], text, colorHex);
+                }
+            });
+        }
+
+        async function populateFontGallery() {
+            if (!fontGalleryEl) return;
+            fontGalleryEl.innerHTML = '<div class="font-loading">Loading Ink/Stitch font library...</div>';
+            try {
+                var list = await loadFontManifest();
+                fontGalleryEl.innerHTML = '';
+                list.forEach(function(item) {
+                    var card = document.createElement('div');
+                    card.className = 'font-card';
+                    card.dataset.fontId = item.id;
+
+                    var head = document.createElement('div');
+                    head.className = 'font-card-head';
+                    var nameEl = document.createElement('span');
+                    nameEl.className = 'font-card-name';
+                    nameEl.textContent = item.name;
+                    var badge = document.createElement('span');
+                    badge.className = 'font-badge ok';
+                    badge.textContent = item.min_mm + '–' + item.max_mm + ' mm';
+                    head.appendChild(nameEl);
+                    head.appendChild(badge);
+                    card.appendChild(head);
+
+                    var prevBox = document.createElement('div');
+                    prevBox.className = 'font-preview-box';
+                    prevBox.innerHTML = '<span style="color:#64748b;font-size:11.5px;">Loading glyphs...</span>';
+                    card.appendChild(prevBox);
+
+                    var foot = document.createElement('div');
+                    foot.className = 'font-card-foot';
+                    var desc = document.createElement('span');
+                    desc.textContent = item.description || (item.keywords || []).join(', ');
+                    var btnInsert = document.createElement('button');
+                    btnInsert.className = 'btn-accent';
+                    btnInsert.textContent = 'Insert';
+                    btnInsert.addEventListener('click', async function() {
+                        btnInsert.disabled = true;
+                        btnInsert.textContent = 'Inserting...';
+                        var M = window.Module;
+                        var beforeDepth = (M && M._eatstitch_api_undo_depth) ? M._eatstitch_api_undo_depth() : 0;
+                        var txt = (fontTextInp ? fontTextInp.value.trim() : '') || 'Hello!';
+                        var hMm = fontHeightInp ? (parseFloat(fontHeightInp.value) || 14) : 14;
+                        var col = fontColorInp ? fontColorInp.value : '#1e3a8a';
+                        var rep = fontReplaceChk ? !!fontReplaceChk.checked : false;
+                        var res = await insertInkstitchFontText(item.id, {
+                            text: txt,
+                            height_mm: hMm,
+                            color: col,
+                            replace_document: rep,
+                            id_prefix: 'font_' + item.id
+                        });
+                        btnInsert.disabled = false;
+                        btnInsert.textContent = 'Insert';
+                        if (res.ok) {
+                            closeFontModal();
+                            var warnTxt = res.scale_warning ? ' (outside ideal scale range — check stitch density)' : '';
+                            appendNotice('Inserted "' + txt + '" in ' + item.name + ' · ' +
+                                (res.stats ? res.stats.stitch_count : 0) + ' stitches' + warnTxt + '.',
+                                { revertToDepth: beforeDepth });
+                        } else {
+                            appendError('Font insert failed: ' + (res.error || 'Unknown error'));
+                        }
+                    });
+                    foot.appendChild(desc);
+                    foot.appendChild(btnInsert);
+                    card.appendChild(foot);
+                    fontGalleryEl.appendChild(card);
+
+                    // Lazy-load each font package and render live preview as soon as it arrives
+                    loadFontPackage(item.id).then(function(pkg) {
+                        var t = fontTextInp ? fontTextInp.value : 'Hello!';
+                        var c = fontColorInp ? fontColorInp.value : '#1e3a8a';
+                        renderFontPreviewInto(prevBox, pkg, t, c);
+                        refreshFontGalleryPreviews();
+                    }).catch(function(err) {
+                        prevBox.innerHTML = '<span style="color:#ef4444;font-size:11px;">' + (err.message || 'Load failed') + '</span>';
+                    });
+                });
+                refreshFontGalleryPreviews();
+            } catch (err) {
+                fontGalleryEl.innerHTML = '<div class="font-loading">' + (err.message || 'Failed to load fonts.') + '</div>';
+            }
+        }
+
+        function openFontModal() {
+            if (!fontModal) return;
+            fontModal.classList.add('open');
+            fontModal.setAttribute('aria-hidden', 'false');
+            if (!fontManifest || (fontGalleryEl && !fontGalleryEl.querySelector('.font-card'))) {
+                populateFontGallery();
+            } else {
+                refreshFontGalleryPreviews();
+            }
+            if (fontTextInp) {
+                fontTextInp.focus();
+                fontTextInp.select();
+            }
+        }
+
+        function closeFontModal() {
+            if (!fontModal) return;
+            fontModal.classList.remove('open');
+            fontModal.setAttribute('aria-hidden', 'true');
+        }
+
+        if (fontToolBtn) fontToolBtn.addEventListener('click', openFontModal);
+        if (fontCloseBtn) fontCloseBtn.addEventListener('click', closeFontModal);
+        if (fontModal) {
+            fontModal.addEventListener('click', function(e) {
+                if (e.target === fontModal) closeFontModal();
+            });
+        }
+        if (fontTextInp) fontTextInp.addEventListener('input', refreshFontGalleryPreviews);
+        if (fontHeightInp) fontHeightInp.addEventListener('input', refreshFontGalleryPreviews);
+        if (fontColorInp) fontColorInp.addEventListener('input', refreshFontGalleryPreviews);
+
+        // ---------------------------------------------------------------------
+        // Saved Designs & Auto-Save (IndexedDB — iOS/iPadOS Safari 15.2+ safe)
+        // ---------------------------------------------------------------------
+        var PROJECTS_DB_NAME = 'eatstitch_studio_v1';
+        var PROJECTS_DB_VERSION = 1;
+        var projectDbPromise = null;
+
+        var projectsModal = document.getElementById('projects-modal');
+        var projectsGalleryEl = document.getElementById('projects-gallery');
+        var projectNameInp = document.getElementById('inp-project-name');
+        var btnProjects = document.getElementById('btn-projects');
+        var btnSaveProject = document.getElementById('btn-save-project');
+        var btnProjectsClose = document.getElementById('btn-projects-close');
+        var btnModalSave = document.getElementById('btn-modal-save');
+        var btnModalSaveCopy = document.getElementById('btn-modal-save-copy');
+
+        function openProjectDB() {
+            if (projectDbPromise) return projectDbPromise;
+            if (!window.indexedDB) {
+                return Promise.reject(new Error('IndexedDB is unavailable in this browser.'));
+            }
+            projectDbPromise = new Promise(function(resolve, reject) {
+                var req = window.indexedDB.open(PROJECTS_DB_NAME, PROJECTS_DB_VERSION);
+                req.onupgradeneeded = function(e) {
+                    var db = e.target.result;
+                    if (!db.objectStoreNames.contains('projects')) {
+                        db.createObjectStore('projects', { keyPath: 'id' });
+                    }
+                    if (!db.objectStoreNames.contains('meta')) {
+                        db.createObjectStore('meta', { keyPath: 'key' });
+                    }
+                };
+                req.onsuccess = function(e) { resolve(e.target.result); };
+                req.onerror = function(e) {
+                    projectDbPromise = null;
+                    reject(e.target.error || new Error('Failed to open local design storage.'));
+                };
+            });
+            return projectDbPromise;
+        }
+
+        function idbGet(storeName, key) {
+            return openProjectDB().then(function(db) {
+                return new Promise(function(resolve, reject) {
+                    var tx = db.transaction(storeName, 'readonly');
+                    var req = tx.objectStore(storeName).get(key);
+                    req.onsuccess = function() { resolve(req.result || null); };
+                    req.onerror = function() { reject(req.error); };
+                });
+            });
+        }
+
+        function idbPut(storeName, value) {
+            return openProjectDB().then(function(db) {
+                return new Promise(function(resolve, reject) {
+                    var tx = db.transaction(storeName, 'readwrite');
+                    tx.objectStore(storeName).put(value);
+                    tx.oncomplete = function() { resolve(true); };
+                    tx.onerror = function() { reject(tx.error); };
+                });
+            });
+        }
+
+        function idbDelete(storeName, key) {
+            return openProjectDB().then(function(db) {
+                return new Promise(function(resolve, reject) {
+                    var tx = db.transaction(storeName, 'readwrite');
+                    tx.objectStore(storeName).delete(key);
+                    tx.oncomplete = function() { resolve(true); };
+                    tx.onerror = function() { reject(tx.error); };
+                });
+            });
+        }
+
+        function idbGetAll(storeName) {
+            return openProjectDB().then(function(db) {
+                return new Promise(function(resolve, reject) {
+                    var tx = db.transaction(storeName, 'readonly');
+                    var req = tx.objectStore(storeName).getAll();
+                    req.onsuccess = function() { resolve(req.result || []); };
+                    req.onerror = function() { reject(req.error); };
+                });
+            });
+        }
+
+        function captureProjectThumbnail() {
+            try {
+                if (!canvas || canvas.width <= 0 || canvas.height <= 0) return '';
+                var maxW = 320, maxH = 200;
+                var scale = Math.min(maxW / canvas.width, maxH / canvas.height, 1);
+                var w = Math.max(1, Math.round(canvas.width * scale));
+                var h = Math.max(1, Math.round(canvas.height * scale));
+                var out = document.createElement('canvas');
+                out.width = w;
+                out.height = h;
+                var ctx = out.getContext('2d');
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(0, 0, w, h);
+                ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, w, h);
+                return out.toDataURL('image/jpeg', 0.72);
+            } catch (_) {
+                return '';
+            }
+        }
+
+        function captureCurrentDesignPayload(includeThumb) {
+            var M = window.Module;
+            if (!M) return null;
+            var hasSvg = M._eatstitch_has_svg ? M._eatstitch_has_svg() : 0;
+            var format = hasSvg ? 'svg' : 'pes';
+            var sz = 0;
+            var ptr = 0;
+            if (hasSvg && M._eatstitch_export_svg_size && M._eatstitch_export_svg_data) {
+                sz = M._eatstitch_export_svg_size();
+                ptr = M._eatstitch_export_svg_data();
+            } else if (M._eatstitch_export_pes_size && M._eatstitch_export_pes_data) {
+                format = 'pes';
+                sz = M._eatstitch_export_pes_size();
+                ptr = M._eatstitch_export_pes_data();
+            }
+            if (!ptr || sz <= 0) return null;
+            var dataCopy = new Uint8Array(M.HEAPU8.subarray(ptr, ptr + sz));
+            return {
+                format: format,
+                data: dataCopy,
+                hoop: M._eatstitch_get_hoop_preset ? M._eatstitch_get_hoop_preset() : 0,
+                stitches: M._eatstitch_get_stitch_count ? M._eatstitch_get_stitch_count() : 0,
+                colors: M._eatstitch_get_color_count ? M._eatstitch_get_color_count() : 0,
+                widthMm: M._eatstitch_get_width_mm ? Number(M._eatstitch_get_width_mm().toFixed(1)) : 0,
+                heightMm: M._eatstitch_get_height_mm ? Number(M._eatstitch_get_height_mm().toFixed(1)) : 0,
+                thumbnail: includeThumb ? captureProjectThumbnail() : '',
+                updatedAt: Date.now()
+            };
+        }
+
+        function writeAutoSave() {
+            var payload = captureCurrentDesignPayload(false);
+            if (!payload) return Promise.resolve();
+            return idbPut('meta', {
+                key: 'autosave',
+                projectId: currentProjectId,
+                name: currentProjectName,
+                format: payload.format,
+                data: payload.data,
+                hoop: payload.hoop,
+                updatedAt: payload.updatedAt
+            }).catch(function() {});
+        }
+
+        function scheduleAutoSave() {
+            if (autoSaveTimer) clearTimeout(autoSaveTimer);
+            autoSaveTimer = setTimeout(function() {
+                autoSaveTimer = null;
+                writeAutoSave();
+            }, 1200);
+        }
+
+        function restoreAutoSavedSession() {
+            idbGet('meta', 'autosave').then(function(rec) {
+                if (!rec || !rec.data || !rec.data.byteLength) return;
+                var bytes = rec.data instanceof Uint8Array ? rec.data : new Uint8Array(rec.data);
+                if (bytes.length === 0) return;
+                suppressAutoSave = true;
+                try {
+                    var ok = loadEmbroideryBytes(bytes, rec.format || 'svg');
+                    if (ok) {
+                        var M = window.Module;
+                        if (typeof rec.hoop === 'number' && M && M._eatstitch_set_hoop_preset) {
+                            M._eatstitch_set_hoop_preset(rec.hoop);
+                        }
+                        currentProjectId = rec.projectId || null;
+                        currentProjectName = rec.name || 'Untitled Design';
+                        if (projectNameInp) projectNameInp.value = currentProjectName;
+                        document.getElementById('sim-slider').value = 1000;
+                        document.getElementById('sim-pct').textContent = '100%';
+                        refreshStats();
+                        appendNotice('Restored last session: "' + currentProjectName + '".');
+                    }
+                } finally {
+                    suppressAutoSave = false;
+                }
+            }).catch(function() {});
+        }
+
+        function formatRelativeTime(ts) {
+            if (!ts) return '';
+            var diff = Math.max(0, Date.now() - ts);
+            var sec = Math.floor(diff / 1000);
+            if (sec < 45) return 'Just now';
+            var min = Math.floor(sec / 60);
+            if (min < 60) return min + 'm ago';
+            var hr = Math.floor(min / 60);
+            if (hr < 24) return hr + 'h ago';
+            var days = Math.floor(hr / 24);
+            if (days < 7) return days + 'd ago';
+            try { return new Date(ts).toLocaleDateString(); } catch (_) { return ''; }
+        }
+
+        function flashSaveButton() {
+            if (!btnSaveProject) return;
+            var orig = btnSaveProject.textContent;
+            btnSaveProject.textContent = 'Saved ✓';
+            btnSaveProject.classList.add('active');
+            setTimeout(function() {
+                btnSaveProject.textContent = orig;
+                btnSaveProject.classList.remove('active');
+            }, 1400);
+        }
+
+        function saveCurrentProject(asCopy, explicitName) {
+            var payload = captureCurrentDesignPayload(true);
+            if (!payload) {
+                appendError('Nothing to save yet.');
+                return Promise.resolve(false);
+            }
+            var chosenName = (typeof explicitName === 'string' ? explicitName : currentProjectName).trim() || 'Untitled Design';
+            var id = (!asCopy && currentProjectId)
+                ? currentProjectId
+                : ('proj_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7));
+
+            var record = {
+                id: id,
+                name: chosenName,
+                format: payload.format,
+                data: payload.data,
+                hoop: payload.hoop,
+                stitches: payload.stitches,
+                colors: payload.colors,
+                widthMm: payload.widthMm,
+                heightMm: payload.heightMm,
+                thumbnail: payload.thumbnail,
+                updatedAt: payload.updatedAt
+            };
+
+            return idbPut('projects', record).then(function() {
+                currentProjectId = id;
+                currentProjectName = chosenName;
+                if (projectNameInp) projectNameInp.value = chosenName;
+                flashSaveButton();
+                writeAutoSave();
+                appendNotice('Saved "' + chosenName + '" to browser library.');
+                if (projectsModal && projectsModal.classList.contains('open')) {
+                    renderProjectsGallery();
+                }
+                return true;
+            }).catch(function(err) {
+                appendError('Save failed: ' + (err && err.message ? err.message : String(err)));
+                return false;
+            });
+        }
+
+        function quickSaveCurrentProject() {
+            return saveCurrentProject(false, currentProjectName);
+        }
+
+        function openSavedProject(rec) {
+            if (!rec || !rec.data) return;
+            var bytes = rec.data instanceof Uint8Array ? rec.data : new Uint8Array(rec.data);
+            suppressAutoSave = true;
+            var ok = false;
+            try {
+                ok = loadEmbroideryBytes(bytes, rec.format || 'svg');
+                if (ok) {
+                    var M = window.Module;
+                    if (typeof rec.hoop === 'number' && M && M._eatstitch_set_hoop_preset) {
+                        M._eatstitch_set_hoop_preset(rec.hoop);
+                    }
+                    if (M && M._eatstitch_reset_camera) M._eatstitch_reset_camera();
+                    currentProjectId = rec.id;
+                    currentProjectName = rec.name || 'Untitled Design';
+                    if (projectNameInp) projectNameInp.value = currentProjectName;
+                    pendingContexts = pendingContexts.filter(function(c) { return c.kind === 'image'; });
+                    renderContextStrip();
+                    document.getElementById('sim-slider').value = 1000;
+                    document.getElementById('sim-pct').textContent = '100%';
+                    refreshStats();
+                }
+            } finally {
+                suppressAutoSave = false;
+            }
+            if (ok) {
+                writeAutoSave();
+                closeProjectsModal();
+                appendNotice('Opened saved design "' + currentProjectName + '".');
+            } else {
+                appendError('Could not load saved design "' + (rec.name || 'Untitled') + '".');
+            }
+        }
+
+        function renderProjectsGallery() {
+            if (!projectsGalleryEl) return;
+            projectsGalleryEl.innerHTML = '<div class="font-loading">Loading saved designs...</div>';
+            idbGetAll('projects').then(function(list) {
+                list.sort(function(a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+                projectsGalleryEl.innerHTML = '';
+                if (list.length === 0) {
+                    projectsGalleryEl.innerHTML =
+                        '<div class="font-loading">No saved designs yet. Click <strong>Save Current</strong> above to store this design in your browser library.</div>';
+                    return;
+                }
+                list.forEach(function(rec) {
+                    var isActive = rec.id === currentProjectId;
+                    var card = document.createElement('div');
+                    card.className = 'project-card' + (isActive ? ' active' : '');
+
+                    var thumb = document.createElement('div');
+                    thumb.className = 'project-thumb';
+                    if (rec.thumbnail) {
+                        var img = document.createElement('img');
+                        img.src = rec.thumbnail;
+                        img.alt = rec.name || 'Design preview';
+                        thumb.appendChild(img);
+                    } else {
+                        thumb.innerHTML = '<span class="project-thumb-empty">✦</span>';
+                    }
+                    thumb.addEventListener('click', function() { openSavedProject(rec); });
+                    card.appendChild(thumb);
+
+                    var head = document.createElement('div');
+                    head.className = 'font-card-head';
+                    var title = document.createElement('span');
+                    title.className = 'font-card-name';
+                    title.textContent = rec.name || 'Untitled Design';
+                    var badges = document.createElement('span');
+                    badges.className = 'project-badges';
+                    badges.innerHTML =
+                        (isActive ? '<span class="font-badge ok">Active</span>' : '') +
+                        '<span class="project-fmt-badge">' + escapeHtml((rec.format || 'svg').toUpperCase()) + '</span>';
+                    head.appendChild(title);
+                    head.appendChild(badges);
+                    card.appendChild(head);
+
+                    var meta = document.createElement('div');
+                    meta.className = 'project-meta';
+                    meta.textContent =
+                        (rec.stitches || 0).toLocaleString() + ' stitches · ' +
+                        (rec.colors || 0) + ' colors · ' +
+                        (rec.widthMm || 0) + '×' + (rec.heightMm || 0) + ' mm · ' +
+                        formatRelativeTime(rec.updatedAt);
+                    card.appendChild(meta);
+
+                    var foot = document.createElement('div');
+                    foot.className = 'project-actions';
+
+                    var btnOpen = document.createElement('button');
+                    btnOpen.className = 'btn-accent';
+                    btnOpen.textContent = 'Open';
+                    btnOpen.addEventListener('click', function() { openSavedProject(rec); });
+
+                    var btnRename = document.createElement('button');
+                    btnRename.className = 'btn-ghost';
+                    btnRename.textContent = 'Rename';
+                    btnRename.addEventListener('click', function() {
+                        var next = window.prompt('Rename design:', rec.name || 'Untitled Design');
+                        if (!next || !next.trim()) return;
+                        rec.name = next.trim();
+                        rec.updatedAt = Date.now();
+                        idbPut('projects', rec).then(function() {
+                            if (currentProjectId === rec.id) {
+                                currentProjectName = rec.name;
+                                if (projectNameInp) projectNameInp.value = currentProjectName;
+                                writeAutoSave();
+                            }
+                            renderProjectsGallery();
+                        });
+                    });
+
+                    var btnDelete = document.createElement('button');
+                    btnDelete.className = 'btn-ghost project-del-btn';
+                    btnDelete.textContent = 'Delete';
+                    btnDelete.addEventListener('click', function() {
+                        if (!window.confirm('Delete "' + (rec.name || 'Untitled Design') + '" from this browser?')) return;
+                        idbDelete('projects', rec.id).then(function() {
+                            if (currentProjectId === rec.id) currentProjectId = null;
+                            renderProjectsGallery();
+                        });
+                    });
+
+                    foot.appendChild(btnOpen);
+                    foot.appendChild(btnRename);
+                    foot.appendChild(btnDelete);
+                    card.appendChild(foot);
+                    projectsGalleryEl.appendChild(card);
+                });
+            }).catch(function(err) {
+                projectsGalleryEl.innerHTML = '<div class="font-loading">' + escapeHtml(err && err.message ? err.message : 'Unable to access browser storage.') + '</div>';
+            });
+        }
+
+        function openProjectsModal() {
+            if (!projectsModal) return;
+            if (projectNameInp) projectNameInp.value = currentProjectName || 'Untitled Design';
+            projectsModal.classList.add('open');
+            projectsModal.setAttribute('aria-hidden', 'false');
+            renderProjectsGallery();
+        }
+
+        function closeProjectsModal() {
+            if (!projectsModal) return;
+            projectsModal.classList.remove('open');
+            projectsModal.setAttribute('aria-hidden', 'true');
+        }
+
+        if (btnProjects) btnProjects.addEventListener('click', openProjectsModal);
+        if (btnSaveProject) btnSaveProject.addEventListener('click', quickSaveCurrentProject);
+        if (btnProjectsClose) btnProjectsClose.addEventListener('click', closeProjectsModal);
+        if (projectsModal) {
+            projectsModal.addEventListener('click', function(e) {
+                if (e.target === projectsModal) closeProjectsModal();
+            });
+        }
+        if (btnModalSave) {
+            btnModalSave.addEventListener('click', function() {
+                var nm = projectNameInp ? projectNameInp.value : currentProjectName;
+                saveCurrentProject(false, nm);
+            });
+        }
+        if (btnModalSaveCopy) {
+            btnModalSaveCopy.addEventListener('click', function() {
+                var nm = projectNameInp ? projectNameInp.value : currentProjectName;
+                saveCurrentProject(true, nm);
+            });
+        }
 
         // Start with chat sidebar open on wide screens, collapsed on small phones
         setChatOpen(window.innerWidth > 780);

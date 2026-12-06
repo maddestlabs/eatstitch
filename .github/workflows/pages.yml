@@ -53,6 +53,7 @@ jobs:
           cp -f build-web/eatstitch.wasm dist/
           cp -f build-web/eatstitch_ui.css dist/
           cp -f build-web/eatstitch_ui.js dist/
+          cp -r assets/fonts dist/fonts
 
           # Standalone WebGL2 fallback (auto-redirected when WebGPU is unavailable)
           cp -f build-webgl/index.html dist/webgl/

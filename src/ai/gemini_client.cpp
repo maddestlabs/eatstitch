@@ -34,7 +34,8 @@ std::string GeminiClient::default_system_instruction() {
         "Always use the provided tools to inspect the current design (get_document_summary, diagnose_design, get_element_details) "
         "before making assumptions about element IDs, bounds, or stitch settings. "
         "All dimensions are in physical millimeters (mm). "
-        "ALWAYS use add_text for lettering/words (it generates crisp machine-embroiderable glyphs; pass over_element_id to center over an element). "
+        "Use add_text for plain/clean standard utility lettering/words (pass over_element_id to center over an element); "
+        "for stylized, decorative, handwritten, or custom-font typography, prefer concept image generation and raster tracing. "
         "ALWAYS prefer add_shape (with replace_id when swapping an existing shape like star -> cross) for standard geometric shapes. "
         "Use fit_to_hoop to scale/center designs into a Brother hoop, add_border for satin/bean/running patch borders, "
         "offset_element for inset/outset contours, boolean_op for Clipper2 union/difference/intersection/xor, "
@@ -46,12 +47,13 @@ std::string GeminiClient::default_system_instruction() {
 std::string GeminiClient::build_embroidery_concept_prompt(const std::string& user_prompt, int max_colors) {
     int colors = (max_colors < 2) ? 2 : (max_colors > 8 ? 8 : max_colors);
     return
-        "Flat 2D vector enamel-pin / screenprint emblem artwork of: " + user_prompt + ". "
-        "STRICT REQUIREMENTS for clean embroidery vector tracing: "
-        "use at most " + std::to_string(colors) + " solid flat colors with sharp crisp edges; "
+        "Bold flat-color 2D vector enamel-pin / embroidered patch artwork of: " + user_prompt + ". "
+        "STRICT EMBROIDERY PATCH REQUIREMENTS for clean vector tracing: "
+        "use at most " + std::to_string(colors) + " solid flat thread colors with sharp crisp edges; "
         "pure solid white background (#FFFFFF) with generous margin around the centered subject; "
-        "bold simple shapes with thick clean regions (no tiny speckles, no thin hairlines); "
-        "NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture, NO text unless explicitly requested.";
+        "bold simple chunky shapes with thick clean strokes (no tiny speckles, no thin hairlines); "
+        "if typography or lettering is included, render it with bold thick readable strokes suitable for machine embroidery; "
+        "NO gradients, NO shading, NO drop shadows, NO halftone, NO photorealistic fabric or 3D thread texture.";
 }
 
 GeminiClient::HttpResult GeminiClient::post_json(const std::string& url, const std::string& body) const {

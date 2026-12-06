@@ -60,6 +60,11 @@ public:
     json::Value trace_rgba(const uint8_t* rgba, int width, int height, const TraceOptions& opts);
     std::string trace_rgba_json(const uint8_t* rgba, int width, int height, const std::string& opts_json);
 
+    // Lays out pre-digitized Ink/Stitch font glyphs (`font.json` + glyph `.svg`) into the live SVG document.
+    std::string add_inkstitch_text_json(const std::string& font_json,
+                                        const std::string& font_svg,
+                                        const std::string& opts_json);
+
     // Returns the Gemini REST API `functionDeclarations` array for all registered tools.
     static json::Value gemini_function_declarations();
     static std::string gemini_function_declarations_json();

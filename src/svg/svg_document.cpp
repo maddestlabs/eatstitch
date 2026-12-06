@@ -346,6 +346,9 @@ void parse_inkstitch_params(pugi::xml_node node, EmbroideryParams& p) {
     get_b("inkstitch:satin_column", p.satin_column);
     get_f("inkstitch:zigzag_spacing_mm", p.zigzag_spacing_mm);
     get_f("inkstitch:pull_compensation_mm", p.pull_compensation_mm);
+    get_b("inkstitch:center_walk_underlay", p.center_walk_underlay);
+    get_b("inkstitch:contour_underlay", p.contour_underlay);
+    get_b("inkstitch:zigzag_underlay", p.zigzag_underlay);
 
     get_i("inkstitch:ties", p.ties);
     get_b("inkstitch:trim_after", p.trim_after);
@@ -712,7 +715,10 @@ std::vector<Polyline> extract_shape_polylines(pugi::xml_node node, const Mat2D& 
 }
 
 void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleState& parent_style,
-                   const std::string& current_layer, std::vector<EmbroideryElement>& out_elements) {
+                   const std::string& current_layer,
+                   const std::string& current_group_id,
+                   const std::string& current_group_label,
+                   std::vector<EmbroideryElement>& out_elements) {
     for (pugi::xml_node child : node.children()) {
         std::string tag = child.name();
         if (tag == "defs" || tag == "metadata" || tag == "sodipodi:namedview" || tag == "image" || tag == "style") {
@@ -733,10 +739,21 @@ void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleSt
 
         if (tag == "g" || tag == "svg") {
             std::string layer = current_layer;
-            if (auto lbl = child.attribute("inkscape:label")) {
-                layer = lbl.value();
+            std::string g_id = current_group_id;
+            std::string g_lbl = current_group_label;
+            const char* lbl_attr = child.attribute("inkscape:label").value();
+            if (lbl_attr && lbl_attr[0] != '\0') {
+                layer = lbl_attr;
             }
-            walk_svg_node(child, combined_xform, st, layer, out_elements);
+            if (tag == "g" && g_id.empty()) {
+                std::string gmode = child.attribute("inkscape:groupmode").value();
+                std::string cid = child.attribute("id").value();
+                if (gmode != "layer" && !cid.empty()) {
+                    g_id = cid;
+                    g_lbl = (lbl_attr && lbl_attr[0] != '\0') ? std::string(lbl_attr) : cid;
+                }
+            }
+            walk_svg_node(child, combined_xform, st, layer, g_id, g_lbl, out_elements);
             continue;
         }
 
@@ -752,6 +769,8 @@ void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleSt
                 child.append_attribute("id") = elem.id.c_str();
             }
             elem.layer_name = current_layer;
+            elem.group_id = current_group_id;
+            elem.group_label = current_group_label;
             elem.xml_node = child;
             parent_xform.to_array(elem.parent_xform);
             local_xform.to_array(elem.local_xform);
@@ -840,7 +859,7 @@ void SvgDocument::rebuild_elements_from_dom() {
     Mat2D root_xform = Mat2D::from_array(root_xform_);
     StyleState root_style;
     apply_node_style(root_style, svg);
-    walk_svg_node(svg, root_xform, root_style, "", elements);
+    walk_svg_node(svg, root_xform, root_style, "", "", "", elements);
 }
 
 void SvgDocument::init_blank(float w_mm, float h_mm, const std::string& doc_name) {
@@ -961,6 +980,30 @@ bool SvgDocument::add_path_mm(const std::string& desired_id,
     svg.remove_child(node);
     rebuild_elements_from_dom();
     return false;
+}
+
+pugi::xml_node SvgDocument::append_mm_group(const std::string& desired_id, const std::string& label) {
+    pugi::xml_node svg = dom_.child("svg");
+    if (!svg) {
+        init_blank(100.0f, 100.0f);
+        svg = dom_.child("svg");
+    }
+    if (!svg.attribute("xmlns:inkstitch")) {
+        svg.append_attribute("xmlns:inkstitch") = "http://inkstitch.org/namespace";
+    }
+    if (!svg.attribute("xmlns:inkscape")) {
+        svg.append_attribute("xmlns:inkscape") = "http://www.inkscape.org/namespaces/inkscape";
+    }
+
+    pugi::xml_node g = svg.append_child("g");
+    if (!desired_id.empty()) g.append_attribute("id") = desired_id.c_str();
+    if (!label.empty()) g.append_attribute("inkscape:label") = label.c_str();
+
+    Mat2D inv_root = Mat2D::from_array(root_xform_).inverse();
+    if (!inv_root.is_identity()) {
+        g.append_attribute("transform") = inv_root.to_svg_matrix().c_str();
+    }
+    return g;
 }
 
 bool SvgDocument::replace_element_path_mm(const std::string& id, const std::string& svg_d_mm) {
@@ -1191,6 +1234,9 @@ void SvgDocument::sync_params_to_dom() {
             set_b(el.xml_node, "inkstitch:satin_column", true);
             set_f(el.xml_node, "inkstitch:zigzag_spacing_mm", el.params.zigzag_spacing_mm);
             set_f(el.xml_node, "inkstitch:pull_compensation_mm", el.params.pull_compensation_mm);
+            if (el.params.center_walk_underlay) set_b(el.xml_node, "inkstitch:center_walk_underlay", true);
+            if (el.params.contour_underlay) set_b(el.xml_node, "inkstitch:contour_underlay", true);
+            if (el.params.zigzag_underlay) set_b(el.xml_node, "inkstitch:zigzag_underlay", true);
             set_style_prop(el.xml_node, "stroke", to_hex(el.has_stroke ? el.stroke_color : el.fill_color));
         } else if (el.kind == ElementKind::RunningStitch) {
             set_f(el.xml_node, "inkstitch:running_stitch_length_mm", el.params.running_stitch_length_mm);
