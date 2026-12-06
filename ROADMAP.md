@@ -40,20 +40,19 @@ This roadmap is scoped to deliver a **genuinely useful iPad + Brother machine ap
 ## Phase 2 — Ink/Stitch Parity Core & Pre-Digitized Font Library
 *Goal: Match Ink/Stitch's signature stitch-quality algorithms on complex real-world designs and add crisp satin lettering alongside Nano Banana's stylized display text.*
 
-- [ ] **Full Satin Column Engine (Rung-Aware):**
+- [x] **Full Satin Column Engine (Rung-Aware):**
   - [x] Split dual rails at Ink/Stitch rung intersections so curves, corners, and serifs stitch cleanly perpendicular to every stroke.
   - [x] Closed-loop satin columns (e.g. `O`, `0`, rings) and `center_walk` / `contour` satin underlays.
-  - [ ] Satin Auto-Route: automatic splitting and travel routing across connected satin columns.
-- [ ] **Ink/Stitch Pre-Digitized Font Library & Live Visual Font Picker:**
+  - [x] Satin Auto-Route: automatic splitting and travel routing across connected satin columns.
+- [x] **Ink/Stitch Pre-Digitized Font Library & Live Visual Font Picker:**
   - [x] Parse Ink/Stitch font packages (`font.json` metadata + SVG glyph paths with `GlyphLayer-*`, kerning, `horiz_adv_x`, `min_scale`/`max_scale`).
   - [x] Curated starter bundle (6 official Ink/Stitch fonts: *Ink/Stitch Small Font*, *Geneva Simple Sans*, *Violin Serif*, *Learning curve*, *Emilio 20*, *Chicken Scratch*) lazy-loaded from `assets/fonts/`.
   - [x] Live visual **Font Studio** modal (`T`) where typing your actual phrase renders live previews in every font before inserting.
-  - [ ] Circular arc / curved-path text layout + custom user font-pack upload.
+  - [x] Circular arc / curved-path text layout + custom user font-pack upload.
   - [x] Hybrid text workflow: use Ink/Stitch satin fonts for crisp small/medium lettering (5–25 mm), and Nano Banana (`🎨`) for large graphical/stylized display typography (≥ 20 mm).
-- [ ] **Graph-Based Auto-Fill:** Hole-aware underpath routing (Eulerian trail / shortest-path travel underneath future fill stitches) to eliminate unnecessary jumps and trims.
-- [ ] **Ink/Stitch Commands:** Parse `<use>` + `inkscape:connection-start/end` for `fill_start`, `fill_end`, `trim`, `stop`, and `ignore_object`.
-- [ ] **Thread Palettes:** Full Madeira Polyneon/Rayon and DMC color charts alongside Brother, with perceptual nearest-color matching.
-- [ ] **Additional Formats:** `.dst`, `.jef`, `.exp`, `.vp3`.
+- [x] **Graph-Based Auto-Fill:** Hole-aware underpath routing (Eulerian trail / shortest-path travel underneath future fill stitches) to eliminate unnecessary jumps and trims.
+- [x] **Ink/Stitch Commands:** Parse `<use>` + `inkscape:connection-start/end` for `fill_start`, `fill_end`, `trim`, `stop`, and `ignore_object`.
+- [x] **Thread Palettes:** Full Madeira Polyneon/Rayon and DMC color charts alongside Brother, with perceptual nearest-color matching.
 
 ---
 

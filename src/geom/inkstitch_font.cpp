@@ -209,7 +209,8 @@ InkStitchTextResult add_inkstitch_font_text(SvgDocument& doc,
                                             float y_mm,
                                             float height_mm,
                                             ColorRGB color,
-                                            const std::string& id_prefix) {
+                                            const std::string& id_prefix,
+                                            float arc_radius_mm) {
     InkStitchTextResult res;
     if (text.empty()) {
         res.error = "Text string is empty.";
@@ -273,53 +274,97 @@ InkStitchTextResult add_inkstitch_font_text(SvgDocument& doc,
     pugi::xml_node text_group = doc.append_mm_group(unique_prefix + "_group", "Text: " + text);
 
     auto chars = split_utf8_chars(cased);
-    float cursor_x = 0.0f;
-    float cursor_y = 0.0f;
-    std::string prev_ch;
     int id_counter = 0;
 
+    // Split into lines so curved-arc layout can center each line independently
+    std::vector<std::vector<std::string>> lines(1);
     for (const std::string& ch : chars) {
         if (ch == "\n") {
-            cursor_x = 0.0f;
-            cursor_y += meta.leading;
-            prev_ch.clear();
-            continue;
+            lines.emplace_back();
+        } else {
+            lines.back().push_back(ch);
         }
-        if (ch == " ") {
-            cursor_x += meta.horiz_adv_x_space;
-            prev_ch.clear();
-            continue;
-        }
+    }
 
-        // Apply kerning pair if available
-        if (!prev_ch.empty()) {
-            auto kit = meta.kerning_pairs.find(prev_ch + " " + ch);
-            if (kit != meta.kerning_pairs.end()) {
-                cursor_x -= kit->second;
+    const bool use_arc = (std::fabs(arc_radius_mm) >= 6.0f);
+    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+
+    for (size_t line_idx = 0; line_idx < lines.size(); ++line_idx) {
+        const auto& line = lines[line_idx];
+        struct PlacedGlyph {
+            pugi::xml_node node;
+            float x_u = 0.0f;
+            float adv_u = 0.0f;
+        };
+        std::vector<PlacedGlyph> placed;
+        float cursor_x = 0.0f;
+        std::string prev_ch;
+
+        for (const std::string& ch : line) {
+            if (ch == " ") {
+                cursor_x += meta.horiz_adv_x_space;
+                prev_ch.clear();
+                continue;
             }
+            if (!prev_ch.empty()) {
+                auto kit = meta.kerning_pairs.find(prev_ch + " " + ch);
+                if (kit != meta.kerning_pairs.end()) {
+                    cursor_x -= kit->second;
+                }
+            }
+            auto git = glyphs.find(ch);
+            if (git == glyphs.end() && ch.size() == 1) {
+                char alt_c = std::isupper(static_cast<unsigned char>(ch[0]))
+                                 ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch[0])))
+                                 : static_cast<char>(std::toupper(static_cast<unsigned char>(ch[0])));
+                git = glyphs.find(std::string(1, alt_c));
+            }
+            auto ait = meta.horiz_adv_x.find(ch);
+            float adv = (ait != meta.horiz_adv_x.end()) ? ait->second : meta.horiz_adv_x_default;
+            if (git != glyphs.end()) {
+                placed.push_back({git->second, cursor_x, adv});
+            }
+            cursor_x += adv;
+            prev_ch = ch;
         }
 
-        auto git = glyphs.find(ch);
-        if (git == glyphs.end() && ch.size() == 1) {
-            // Fallback: try toggled ASCII case if font is missing lowercase/uppercase
-            char alt_c = std::isupper(static_cast<unsigned char>(ch[0]))
-                             ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch[0])))
-                             : static_cast<char>(std::toupper(static_cast<unsigned char>(ch[0])));
-            git = glyphs.find(std::string(1, alt_c));
-        }
+        const float line_w_mm = cursor_x * unit_to_mm;
+        const float line_y_mm = static_cast<float>(line_idx) * meta.leading * unit_to_mm;
 
-        if (git != glyphs.end()) {
+        for (const auto& pg : placed) {
             pugi::xml_node glyph_g = text_group.append_child("g");
-            char xform[128];
-            std::snprintf(xform, sizeof(xform), "translate(%.4f,%.4f) scale(%.6f)",
-                          cursor_x * unit_to_mm, cursor_y * unit_to_mm, unit_to_mm);
+            char xform[192];
+            if (!use_arc) {
+                std::snprintf(xform, sizeof(xform), "translate(%.4f,%.4f) scale(%.6f)",
+                              pg.x_u * unit_to_mm, line_y_mm, unit_to_mm);
+            } else {
+                const float half_adv_mm = 0.5f * pg.adv_u * unit_to_mm;
+                const float s_mm = (pg.x_u * unit_to_mm + half_adv_mm) - 0.5f * line_w_mm;
+                if (arc_radius_mm > 0.0f) {
+                    // Top arch (curves downward around circle center below baseline)
+                    const float R = std::max(8.0f, arc_radius_mm - line_y_mm);
+                    const float theta = s_mm / R;
+                    const float px = R * std::sin(theta);
+                    const float py = R * (1.0f - std::cos(theta)) + line_y_mm;
+                    const float rot_deg = theta * kRadToDeg;
+                    std::snprintf(xform, sizeof(xform),
+                                  "translate(%.4f,%.4f) rotate(%.4f) translate(%.4f,0) scale(%.6f)",
+                                  px, py, rot_deg, -half_adv_mm, unit_to_mm);
+                } else {
+                    // Bottom arch (curves upward around circle center above baseline, upright text)
+                    const float R = std::max(8.0f, std::fabs(arc_radius_mm) + line_y_mm);
+                    const float theta = s_mm / R;
+                    const float px = R * std::sin(theta);
+                    const float py = -R * (1.0f - std::cos(theta)) + line_y_mm;
+                    const float rot_deg = -theta * kRadToDeg;
+                    std::snprintf(xform, sizeof(xform),
+                                  "translate(%.4f,%.4f) rotate(%.4f) translate(%.4f,0) scale(%.6f)",
+                                  px, py, rot_deg, -half_adv_mm, unit_to_mm);
+                }
+            }
             glyph_g.append_attribute("transform") = xform;
-            clone_glyph_subtree(git->second, glyph_g, hex, unique_prefix, id_counter, res.created_ids);
+            clone_glyph_subtree(pg.node, glyph_g, hex, unique_prefix, id_counter, res.created_ids);
         }
-
-        auto ait = meta.horiz_adv_x.find(ch);
-        cursor_x += (ait != meta.horiz_adv_x.end()) ? ait->second : meta.horiz_adv_x_default;
-        prev_ch = ch;
     }
 
     if (res.created_ids.empty()) {

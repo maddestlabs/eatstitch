@@ -1997,8 +1997,20 @@
         var fontHeightInp = document.getElementById('inp-font-height');
         var fontHeightVal = document.getElementById('val-font-height');
         var fontColorInp = document.getElementById('inp-font-color');
+        var fontArcSel = document.getElementById('sel-font-arc');
+        var fontArcRadiusInp = document.getElementById('inp-font-arc-radius');
+        var fontArcRadiusVal = document.getElementById('val-font-arc-radius');
         var fontReplaceChk = document.getElementById('chk-font-replace');
+        var fontUploadBtn = document.getElementById('btn-font-upload');
+        var fontUploadInp = document.getElementById('inp-font-upload');
         var fontGalleryEl = document.getElementById('font-gallery');
+
+        function getCurrentFontArcRadiusMm() {
+            var mode = fontArcSel ? parseInt(fontArcSel.value, 10) : 0;
+            if (!mode) return 0;
+            var r = fontArcRadiusInp ? (parseFloat(fontArcRadiusInp.value) || 40) : 40;
+            return mode * r;
+        }
 
         var fontBaseUrl = './fonts/';
         var fontManifest = null;
@@ -2098,7 +2110,7 @@
             }
         }
 
-        function renderFontPreviewInto(container, pkg, rawText, colorHex) {
+        function renderFontPreviewInto(container, pkg, rawText, colorHex, arcRadiusMm, heightMm) {
             var meta = pkg.meta || {};
             var text = (rawText || '').trim() || 'Hello!';
             if (meta.letter_case === 'upper') text = text.toUpperCase();
@@ -2109,6 +2121,12 @@
             var defAdv = meta.horiz_adv_x_default || 30;
             var spAdv = meta.horiz_adv_x_space || 25;
             var leading = meta.leading || 60;
+            var kPxToMm = 25.4 / 96.0;
+            var metaSize = Math.max(1.0, meta.size || 15.0);
+            var hMm = Math.max(3.0, heightMm || metaSize);
+            var unitToMm = kPxToMm * Math.min(4.0, Math.max(0.25, hMm / metaSize));
+            var arcR = arcRadiusMm || 0;
+            var useArc = Math.abs(arcR) >= 6.0;
 
             var ns = 'http://www.w3.org/2000/svg';
             var svg = document.createElementNS(ns, 'svg');
@@ -2116,30 +2134,66 @@
             var rootG = document.createElementNS(ns, 'g');
             svg.appendChild(rootG);
 
-            var chars = Array.from(text);
-            var cx = 0;
-            var cy = 0;
-            var prev = '';
-            var strokeW = Math.max(1.2, (meta.size || 15) * 0.14);
+            var lines = text.split('\n');
+            var strokeW = Math.max(1.2, metaSize * 0.14);
 
-            for (var i = 0; i < chars.length; i++) {
-                var ch = chars[i];
-                if (ch === '\n') { cx = 0; cy += leading; prev = ''; continue; }
-                if (ch === ' ') { cx += spAdv; prev = ''; continue; }
-                if (prev) {
-                    var kVal = kernMap[prev + ' ' + ch];
-                    if (typeof kVal === 'number') cx -= kVal;
+            for (var li = 0; li < lines.length; li++) {
+                var chars = Array.from(lines[li]);
+                var placed = [];
+                var cx = 0;
+                var prev = '';
+                for (var i = 0; i < chars.length; i++) {
+                    var ch = chars[i];
+                    if (ch === ' ') { cx += spAdv; prev = ''; continue; }
+                    if (prev) {
+                        var kVal = kernMap[prev + ' ' + ch];
+                        if (typeof kVal === 'number') cx -= kVal;
+                    }
+                    var glyphPaths = pkg.glyphs[ch];
+                    if (!glyphPaths && ch.length === 1) {
+                        var alt = (ch === ch.toUpperCase()) ? ch.toLowerCase() : ch.toUpperCase();
+                        glyphPaths = pkg.glyphs[alt];
+                    }
+                    var adv = (typeof advMap[ch] === 'number') ? advMap[ch] : defAdv;
+                    if (glyphPaths && glyphPaths.length > 0) {
+                        placed.push({ paths: glyphPaths, x: cx, adv: adv });
+                    }
+                    cx += adv;
+                    prev = ch;
                 }
-                var glyphPaths = pkg.glyphs[ch];
-                if (!glyphPaths && ch.length === 1) {
-                    var alt = (ch === ch.toUpperCase()) ? ch.toLowerCase() : ch.toUpperCase();
-                    glyphPaths = pkg.glyphs[alt];
-                }
-                if (glyphPaths && glyphPaths.length > 0) {
+
+                var lineW = cx;
+                var lineY = li * leading;
+                var rUnits = Math.abs(arcR) / Math.max(unitToMm, 1e-4);
+
+                for (var pi = 0; pi < placed.length; pi++) {
+                    var pg = placed[pi];
                     var gg = document.createElementNS(ns, 'g');
-                    gg.setAttribute('transform', 'translate(' + cx.toFixed(2) + ',' + cy.toFixed(2) + ')');
-                    for (var j = 0; j < glyphPaths.length; j++) {
-                        var gp = glyphPaths[j];
+                    if (!useArc) {
+                        gg.setAttribute('transform', 'translate(' + pg.x.toFixed(2) + ',' + lineY.toFixed(2) + ')');
+                    } else {
+                        var halfAdv = 0.5 * pg.adv;
+                        var sU = (pg.x + halfAdv) - 0.5 * lineW;
+                        if (arcR > 0) {
+                            var Ru = Math.max(20, rUnits - lineY);
+                            var th = sU / Ru;
+                            var px = Ru * Math.sin(th);
+                            var py = Ru * (1 - Math.cos(th)) + lineY;
+                            var rotDeg = th * 180 / Math.PI;
+                            gg.setAttribute('transform',
+                                'translate(' + px.toFixed(2) + ',' + py.toFixed(2) + ') rotate(' + rotDeg.toFixed(2) + ') translate(' + (-halfAdv).toFixed(2) + ',0)');
+                        } else {
+                            var Ru2 = Math.max(20, rUnits + lineY);
+                            var th2 = sU / Ru2;
+                            var px2 = Ru2 * Math.sin(th2);
+                            var py2 = -Ru2 * (1 - Math.cos(th2)) + lineY;
+                            var rotDeg2 = -th2 * 180 / Math.PI;
+                            gg.setAttribute('transform',
+                                'translate(' + px2.toFixed(2) + ',' + py2.toFixed(2) + ') rotate(' + rotDeg2.toFixed(2) + ') translate(' + (-halfAdv).toFixed(2) + ',0)');
+                        }
+                    }
+                    for (var j = 0; j < pg.paths.length; j++) {
+                        var gp = pg.paths[j];
                         if (gp.isDashed && !gp.isSatin) continue;
                         var pEl = document.createElementNS(ns, 'path');
                         pEl.setAttribute('d', gp.d);
@@ -2152,8 +2206,6 @@
                     }
                     rootG.appendChild(gg);
                 }
-                cx += (typeof advMap[ch] === 'number') ? advMap[ch] : defAdv;
-                prev = ch;
             }
 
             container.innerHTML = '';
@@ -2176,7 +2228,12 @@
             var text = fontTextInp ? fontTextInp.value : 'Hello!';
             var hMm = fontHeightInp ? (parseFloat(fontHeightInp.value) || 14) : 14;
             var colorHex = fontColorInp ? fontColorInp.value : '#1e3a8a';
+            var arcR = getCurrentFontArcRadiusMm();
             if (fontHeightVal) fontHeightVal.textContent = hMm + ' mm';
+            if (fontArcRadiusInp) fontArcRadiusInp.disabled = (arcR === 0);
+            if (fontArcRadiusVal) {
+                fontArcRadiusVal.textContent = (arcR === 0) ? 'Straight' : ('R ' + Math.abs(arcR) + ' mm');
+            }
 
             fontManifest.forEach(function(item) {
                 var card = fontGalleryEl.querySelector('.font-card[data-font-id="' + item.id + '"]');
@@ -2191,7 +2248,7 @@
                 }
                 var previewBox = card.querySelector('.font-preview-box');
                 if (previewBox && fontCache[item.id]) {
-                    renderFontPreviewInto(previewBox, fontCache[item.id], text, colorHex);
+                    renderFontPreviewInto(previewBox, fontCache[item.id], text, colorHex, arcR, hMm);
                 }
             });
         }
@@ -2244,6 +2301,7 @@
                             text: txt,
                             height_mm: hMm,
                             color: col,
+                            arc_radius_mm: getCurrentFontArcRadiusMm(),
                             replace_document: rep,
                             id_prefix: 'font_' + item.id
                         });
@@ -2268,7 +2326,8 @@
                     loadFontPackage(item.id).then(function(pkg) {
                         var t = fontTextInp ? fontTextInp.value : 'Hello!';
                         var c = fontColorInp ? fontColorInp.value : '#1e3a8a';
-                        renderFontPreviewInto(prevBox, pkg, t, c);
+                        var h = fontHeightInp ? (parseFloat(fontHeightInp.value) || 14) : 14;
+                        renderFontPreviewInto(prevBox, pkg, t, c, getCurrentFontArcRadiusMm(), h);
                         refreshFontGalleryPreviews();
                     }).catch(function(err) {
                         prevBox.innerHTML = '<span style="color:#ef4444;font-size:11px;">' + (err.message || 'Load failed') + '</span>';
@@ -2311,6 +2370,65 @@
         if (fontTextInp) fontTextInp.addEventListener('input', refreshFontGalleryPreviews);
         if (fontHeightInp) fontHeightInp.addEventListener('input', refreshFontGalleryPreviews);
         if (fontColorInp) fontColorInp.addEventListener('input', refreshFontGalleryPreviews);
+        if (fontArcSel) fontArcSel.addEventListener('change', refreshFontGalleryPreviews);
+        if (fontArcRadiusInp) fontArcRadiusInp.addEventListener('input', refreshFontGalleryPreviews);
+
+        // Custom user Ink/Stitch font-pack upload (select font.json + glyph .svg together)
+        if (fontUploadBtn && fontUploadInp) {
+            fontUploadBtn.addEventListener('click', function() {
+                fontUploadInp.value = '';
+                fontUploadInp.click();
+            });
+            fontUploadInp.addEventListener('change', async function() {
+                var files = Array.from(fontUploadInp.files || []);
+                if (files.length < 2) {
+                    appendNotice('Select both font.json and the glyph .svg file from your Ink/Stitch font folder.');
+                    return;
+                }
+                var jsonFile = files.find(function(f) { return f.name.toLowerCase().endsWith('.json'); });
+                var svgFile = files.find(function(f) { return f.name.toLowerCase().endsWith('.svg'); });
+                if (!jsonFile || !svgFile) {
+                    appendError('Custom font import requires one .json (font.json) and one .svg (e.g. ltr.svg) file.');
+                    return;
+                }
+                try {
+                    var rawJson = await jsonFile.text();
+                    var rawSvg = await svgFile.text();
+                    var meta = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
+                    var glyphs = parseFontGlyphsForPreview(rawSvg);
+                    if (!Object.keys(glyphs).length) {
+                        appendError('No GlyphLayer-* groups found in "' + svgFile.name + '".');
+                        return;
+                    }
+                    await loadFontManifest();
+                    var baseName = (meta.name || svgFile.name.replace(/\.svg$/i, '') || 'Custom Font').trim();
+                    var customId = 'custom_' + baseName.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '_' + (Date.now() % 10000);
+                    var baseSize = meta.size || 15;
+                    var entry = {
+                        id: customId,
+                        name: baseName + ' (Custom)',
+                        description: meta.description || ('Imported pack · ' + Object.keys(glyphs).length + ' glyphs'),
+                        min_mm: Math.round(baseSize * (meta.min_scale || 0.7)),
+                        max_mm: Math.round(baseSize * (meta.max_scale || 2.0)),
+                        svg: svgFile.name,
+                        custom: true
+                    };
+                    fontManifest.unshift(entry);
+                    fontCache[customId] = {
+                        id: customId,
+                        entry: entry,
+                        meta: meta,
+                        rawJson: rawJson,
+                        rawSvg: rawSvg,
+                        glyphs: glyphs
+                    };
+                    await populateFontGallery();
+                    appendNotice('Imported custom Ink/Stitch font "' + baseName + '" (' + Object.keys(glyphs).length + ' glyphs).');
+                } catch (err) {
+                    appendError('Custom font import failed: ' + (err && err.message ? err.message : String(err)));
+                }
+            });
+        }
 
         // ---------------------------------------------------------------------
         // Saved Designs & Auto-Save (IndexedDB — iOS/iPadOS Safari 15.2+ safe)

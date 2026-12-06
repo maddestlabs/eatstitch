@@ -192,10 +192,23 @@
                         <label>Thread</label>
                         <input id="inp-font-color" type="color" value="#1e3a8a" title="Thread Color">
                     </div>
+                    <div class="font-ctrl-group">
+                        <label>Curve <strong id="val-font-arc-radius">Straight</strong></label>
+                        <div style="display:flex;gap:6px;align-items:center;">
+                            <select id="sel-font-arc" style="font-size:12px;padding:3px 6px;border-radius:6px;background:rgba(15,23,42,0.8);color:#e2e8f0;border:1px solid rgba(148,163,184,0.25);">
+                                <option value="0" selected>Straight</option>
+                                <option value="1">Top Arch</option>
+                                <option value="-1">Bottom Arch</option>
+                            </select>
+                            <input id="inp-font-arc-radius" type="range" min="15" max="120" value="40" disabled style="width:76px;" title="Arc Radius (mm)">
+                        </div>
+                    </div>
                     <label class="font-replace-chk">
                         <input id="chk-font-replace" type="checkbox">
                         <span>New design</span>
                     </label>
+                    <button id="btn-font-upload" class="btn-ghost" style="font-size:12px;padding:5px 9px;" title="Import custom Ink/Stitch font pack (select font.json + .svg together)">+ Import Pack</button>
+                    <input id="inp-font-upload" type="file" accept=".json,.svg" multiple style="display:none;">
                 </div>
                 <div id="font-gallery" class="font-gallery">
                     <div class="font-loading">Loading Ink/Stitch font library...</div>

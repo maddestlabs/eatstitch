@@ -19,6 +19,7 @@ struct InkStitchTextResult {
 
 // Lays out `text` using an Ink/Stitch font package (`font.json` + glyph `.svg`)
 // and appends the real pre-digitized satin/running SVG paths into `doc`, centered at (x_mm, y_mm).
+// `arc_radius_mm`: 0 = straight horizontal text, >0 = top circular arch, <0 = bottom circular arch.
 InkStitchTextResult add_inkstitch_font_text(SvgDocument& doc,
                                             const std::string& font_json,
                                             const std::string& font_svg,
@@ -27,6 +28,7 @@ InkStitchTextResult add_inkstitch_font_text(SvgDocument& doc,
                                             float y_mm,
                                             float height_mm,
                                             ColorRGB color,
-                                            const std::string& id_prefix = "font_text");
+                                            const std::string& id_prefix = "font_text",
+                                            float arc_radius_mm = 0.0f);
 
 } // namespace eatstitch::geom

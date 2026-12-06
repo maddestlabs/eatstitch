@@ -352,6 +352,7 @@ void parse_inkstitch_params(pugi::xml_node node, EmbroideryParams& p) {
 
     get_i("inkstitch:ties", p.ties);
     get_b("inkstitch:trim_after", p.trim_after);
+    get_b("inkstitch:stop_after", p.stop_after);
 }
 
 // Adaptive cubic Bezier flattening in mm space
@@ -714,11 +715,42 @@ std::vector<Polyline> extract_shape_polylines(pugi::xml_node node, const Mat2D& 
     return {};
 }
 
+struct CommandSymbolUse {
+    std::string id;
+    std::string command; // "fill_start", "fill_end", "trim", "stop", "ignore_object", etc.
+    Vec2 pos_mm{};
+};
+
+struct CommandConnector {
+    std::string start_id;
+    std::string end_id;
+};
+
+std::string strip_hash_prefix(const char* raw) {
+    if (!raw || !*raw) return {};
+    std::string s = trim(raw);
+    if (!s.empty() && s[0] == '#') s.erase(0, 1);
+    return s;
+}
+
+std::string extract_inkstitch_command_name(pugi::xml_node use_node) {
+    const char* href = use_node.attribute("xlink:href").value();
+    if (!href || !*href) href = use_node.attribute("href").value();
+    if (!href || !*href) return {};
+    std::string s = to_lower(strip_hash_prefix(href));
+    const std::string prefix = "inkstitch_";
+    size_t pos = s.find(prefix);
+    if (pos == std::string::npos) return {};
+    return s.substr(pos + prefix.size());
+}
+
 void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleState& parent_style,
                    const std::string& current_layer,
                    const std::string& current_group_id,
                    const std::string& current_group_label,
-                   std::vector<EmbroideryElement>& out_elements) {
+                   std::vector<EmbroideryElement>& out_elements,
+                   std::unordered_map<std::string, CommandSymbolUse>& out_cmd_uses,
+                   std::vector<CommandConnector>& out_connectors) {
     for (pugi::xml_node child : node.children()) {
         std::string tag = child.name();
         if (tag == "defs" || tag == "metadata" || tag == "sodipodi:namedview" || tag == "image" || tag == "style") {
@@ -737,6 +769,23 @@ void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleSt
         Mat2D local_xform = parse_transform_attr(child.attribute("transform").value());
         Mat2D combined_xform = Mat2D::multiply(parent_xform, local_xform);
 
+        if (tag == "use") {
+            std::string cmd = extract_inkstitch_command_name(child);
+            if (!cmd.empty()) {
+                std::string uid = child.attribute("id").value();
+                if (!uid.empty()) {
+                    float ux = child.attribute("x").as_float(0.0f);
+                    float uy = child.attribute("y").as_float(0.0f);
+                    CommandSymbolUse use_info;
+                    use_info.id = uid;
+                    use_info.command = cmd;
+                    use_info.pos_mm = combined_xform.apply(ux, uy);
+                    out_cmd_uses[uid] = std::move(use_info);
+                }
+            }
+            continue;
+        }
+
         if (tag == "g" || tag == "svg") {
             std::string layer = current_layer;
             std::string g_id = current_group_id;
@@ -753,8 +802,22 @@ void walk_svg_node(pugi::xml_node node, const Mat2D& parent_xform, const StyleSt
                     g_lbl = (lbl_attr && lbl_attr[0] != '\0') ? std::string(lbl_attr) : cid;
                 }
             }
-            walk_svg_node(child, combined_xform, st, layer, g_id, g_lbl, out_elements);
+            walk_svg_node(child, combined_xform, st, layer, g_id, g_lbl, out_elements, out_cmd_uses, out_connectors);
             continue;
+        }
+
+        if (tag == "path") {
+            const char* conn_start = child.attribute("inkscape:connection-start").value();
+            const char* conn_end = child.attribute("inkscape:connection-end").value();
+            if ((conn_start && *conn_start) || (conn_end && *conn_end)) {
+                CommandConnector conn;
+                conn.start_id = strip_hash_prefix(conn_start);
+                conn.end_id = strip_hash_prefix(conn_end);
+                if (!conn.start_id.empty() && !conn.end_id.empty()) {
+                    out_connectors.push_back(std::move(conn));
+                }
+                continue; // Never stitch Inkscape command connectors
+            }
         }
 
         if (tag == "path" || tag == "rect" || tag == "circle" || tag == "ellipse" ||
@@ -859,7 +922,67 @@ void SvgDocument::rebuild_elements_from_dom() {
     Mat2D root_xform = Mat2D::from_array(root_xform_);
     StyleState root_style;
     apply_node_style(root_style, svg);
-    walk_svg_node(svg, root_xform, root_style, "", "", "", elements);
+    std::unordered_map<std::string, CommandSymbolUse> cmd_uses;
+    std::vector<CommandConnector> connectors;
+    walk_svg_node(svg, root_xform, root_style, "", "", "", elements, cmd_uses, connectors);
+
+    // Resolve Ink/Stitch attached commands (<use href="#inkstitch_*"> + inkscape:connection-start/end)
+    if (!cmd_uses.empty() && !connectors.empty()) {
+        std::unordered_map<std::string, size_t> elem_by_id;
+        elem_by_id.reserve(elements.size());
+        for (size_t i = 0; i < elements.size(); ++i) {
+            elem_by_id[elements[i].id] = i;
+        }
+
+        for (const auto& conn : connectors) {
+            const CommandSymbolUse* cmd = nullptr;
+            std::string target_id;
+
+            auto it_s = cmd_uses.find(conn.start_id);
+            auto it_e = cmd_uses.find(conn.end_id);
+            if (it_s != cmd_uses.end()) {
+                cmd = &it_s->second;
+                target_id = conn.end_id;
+            } else if (it_e != cmd_uses.end()) {
+                cmd = &it_e->second;
+                target_id = conn.start_id;
+            }
+            if (!cmd || target_id.empty()) continue;
+
+            auto apply_cmd = [&](EmbroideryElement& el) {
+                if (cmd->command == "fill_start") {
+                    el.has_fill_start = true;
+                    el.fill_start_mm = cmd->pos_mm;
+                } else if (cmd->command == "fill_end") {
+                    el.has_fill_end = true;
+                    el.fill_end_mm = cmd->pos_mm;
+                } else if (cmd->command == "trim") {
+                    el.params.trim_after = true;
+                } else if (cmd->command == "stop") {
+                    el.params.stop_after = true;
+                } else if (cmd->command == "ignore_object") {
+                    el.ignored_by_command = true;
+                }
+            };
+
+            auto it_el = elem_by_id.find(target_id);
+            if (it_el != elem_by_id.end()) {
+                apply_cmd(elements[it_el->second]);
+            } else {
+                // Command may also be connected to a <g> group ID; apply to matching group members
+                for (auto& el : elements) {
+                    if (el.group_id == target_id) {
+                        apply_cmd(el);
+                    }
+                }
+            }
+        }
+
+        elements.erase(
+            std::remove_if(elements.begin(), elements.end(),
+                           [](const EmbroideryElement& el) { return el.ignored_by_command; }),
+            elements.end());
+    }
 }
 
 void SvgDocument::init_blank(float w_mm, float h_mm, const std::string& doc_name) {
@@ -1253,6 +1376,9 @@ void SvgDocument::sync_params_to_dom() {
         }
         if (el.params.trim_after || el.xml_node.attribute("inkstitch:trim_after")) {
             set_b(el.xml_node, "inkstitch:trim_after", el.params.trim_after);
+        }
+        if (el.params.stop_after || el.xml_node.attribute("inkstitch:stop_after")) {
+            set_b(el.xml_node, "inkstitch:stop_after", el.params.stop_after);
         }
     }
 }

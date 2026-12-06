@@ -501,6 +501,12 @@ json::Value EmbroideryAPI::tool_get_document_summary() {
             item["color_hex"] = color_to_hex(c);
             uint8_t br = nearest_brother_palette_index(c);
             item["brother_thread"] = brother_palette_name(br);
+            auto mp = nearest_thread_color(c, ThreadBrand::MadeiraPolyneon);
+            auto mr = nearest_thread_color(c, ThreadBrand::MadeiraRayon);
+            auto dmc = nearest_thread_color(c, ThreadBrand::DMC);
+            item["madeira_polyneon"] = std::string(mp.catalog_code) + " " + mp.name;
+            item["madeira_rayon"] = std::string(mr.catalog_code) + " " + mr.name;
+            item["dmc_thread"] = std::string(dmc.catalog_code) + " " + dmc.name;
             StitchBounds b = compute_element_bounds(el);
             if (b.valid) {
                 json::Value bobj = json::Value::object();
@@ -691,7 +697,7 @@ json::Value EmbroideryAPI::tool_set_thread_color(const json::Value& args) {
 
     ColorRGB target_rgb{};
     std::string resolved_name;
-    BrotherThreadEntry brother{};
+    ThreadColorEntry matched_thread{};
     if (parse_hex_color(color_str, target_rgb)) {
         if (args.get("snap_to_brother").as_bool(false)) {
             uint8_t br = nearest_brother_palette_index(target_rgb);
@@ -700,11 +706,11 @@ json::Value EmbroideryAPI::tool_set_thread_color(const json::Value& args) {
         } else {
             resolved_name = brother_palette_name(nearest_brother_palette_index(target_rgb));
         }
-    } else if (find_brother_thread(color_str, brother)) {
-        target_rgb = brother.rgb;
-        resolved_name = brother.name;
+    } else if (find_thread_color(color_str, matched_thread)) {
+        target_rgb = matched_thread.rgb;
+        resolved_name = std::string(matched_thread.brand_name) + " " + matched_thread.catalog_code + " " + matched_thread.name;
     } else {
-        return make_error("Unrecognized color '" + color_str + "'. Use hex (#RRGGBB) or a Brother thread name/code (e.g. 'Red', '800', 'Royal Purple').");
+        return make_error("Unrecognized color '" + color_str + "'. Use hex (#RRGGBB) or a Brother / Madeira / DMC thread name or code (e.g. 'Red', '800', 'Madeira 1839', 'DMC 666').");
     }
 
     record_mutation_before_edit();
@@ -1800,6 +1806,7 @@ std::string EmbroideryAPI::add_inkstitch_text_json(const std::string& font_json,
     std::string over_id;
     bool has_x = false, has_y = false;
     float x_mm = 50.0f, y_mm = 50.0f;
+    float arc_radius_mm = 0.0f;
     bool replace_doc = false;
 
     if (!opts_json.empty()) {
@@ -1813,6 +1820,7 @@ std::string EmbroideryAPI::add_inkstitch_text_json(const std::string& font_json,
             if (o.contains("over_element_id") && o.get("over_element_id").is_string()) over_id = o.get("over_element_id").as_string();
             if (o.contains("x_mm")) { x_mm = o.get("x_mm").as_float(50.0f); has_x = true; }
             if (o.contains("y_mm")) { y_mm = o.get("y_mm").as_float(50.0f); has_y = true; }
+            if (o.contains("arc_radius_mm")) arc_radius_mm = std::clamp(o.get("arc_radius_mm").as_float(0.0f), -250.0f, 250.0f);
             if (o.contains("replace_document")) replace_doc = o.get("replace_document").as_bool(false);
         }
     }
@@ -1822,10 +1830,10 @@ std::string EmbroideryAPI::add_inkstitch_text_json(const std::string& font_json,
     }
 
     ColorRGB color{17, 24, 39};
-    BrotherThreadEntry brother{};
+    ThreadColorEntry matched_thread{};
     if (!parse_hex_color(color_str, color)) {
-        if (find_brother_thread(color_str, brother)) {
-            color = brother.rgb;
+        if (find_thread_color(color_str, matched_thread)) {
+            color = matched_thread.rgb;
         }
     }
 
@@ -1855,7 +1863,7 @@ std::string EmbroideryAPI::add_inkstitch_text_json(const std::string& font_json,
     }
 
     auto tr = geom::add_inkstitch_font_text(
-        *hooks_.svg_doc, font_json, font_svg, text, x_mm, y_mm, height_mm, color, id_prefix);
+        *hooks_.svg_doc, font_json, font_svg, text, x_mm, y_mm, height_mm, color, id_prefix, arc_radius_mm);
 
     if (!tr.ok) {
         return json::stringify(make_error(tr.error));

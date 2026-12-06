@@ -50,9 +50,10 @@ struct EmbroideryParams {
     bool contour_underlay = false;
     bool zigzag_underlay = false;
 
-    // Ties / trims
+    // Ties / trims / stops
     int ties = 0; // 0 = both, 1 = before, 2 = after, 3 = neither
     bool trim_after = false;
+    bool stop_after = false;
 };
 
 struct EmbroideryElement {
@@ -73,6 +74,13 @@ struct EmbroideryElement {
 
     std::vector<Polyline> subpaths; // Already transformed into physical mm
     EmbroideryParams params;
+
+    // Ink/Stitch attached command markers (via <use> + inkscape:connection-start/end)
+    bool has_fill_start = false;
+    Vec2 fill_start_mm{};
+    bool has_fill_end = false;
+    Vec2 fill_end_mm{};
+    bool ignored_by_command = false;
 
     // Affine transforms [a, b, c, d, e, f] captured during DOM walk for exact mm-space edits
     float parent_xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
