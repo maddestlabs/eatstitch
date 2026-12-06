@@ -36,5 +36,6 @@ Because Eatstitch runs in Safari on iPadOS (via the standalone single-threaded W
 3. **Export `.pes`:**
    - Tap **Export `.pes`** → browser downloads the `.pes` file directly into iPadOS **Files**.
    - **USB Transfer:** Copy from Files onto a Lightning/USB-C thumb drive plugged into the iPad, then plug into the Brother machine.
+   - **Direct Wi-Fi Transfer via Pi Zero Bridge (Non-Wi-Fi Brother models):** Send `.pes` files straight over local Wi-Fi to a Raspberry Pi Zero 2 W acting as a virtual USB thumb drive — see [PI_ZERO_WIFI_BRIDGE.md](PI_ZERO_WIFI_BRIDGE.md) and [`pi-bridge/`](../pi-bridge/).
    - **Wireless Transfer (WLAN / Skitch models):** Open the exported `.pes` in Brother's companion app or transfer over local network.
 4. **Optional Round-Trip:** Tap **Save `.svg`** to write updated `inkstitch:*` parameters back to the SVG for later editing in desktop Ink/Stitch.

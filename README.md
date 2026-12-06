@@ -43,6 +43,7 @@ eatstitch/
 ├── docs/
 │   ├── INKSTITCH_COMPAT.md      # inkstitch:* SVG spec, path conventions, round-trip rules
 │   ├── BROTHER_PES_WORKFLOW.md  # Brother .pes/.pec constraints & iPad transfer workflow
+│   ├── PI_ZERO_WIFI_BRIDGE.md   # Pi Zero 2 W hardware safety & Wi-Fi USB bridge guide
 │   └── GEMINI_COPILOT.md        # Headless EmbroideryAPI & Gemini Function Calling spec
 ├── include/eatstitch/
 │   ├── svg/                     # pugixml DOM loader, path/transform/mm-unit extractor
@@ -62,6 +63,7 @@ eatstitch/
 ├── web/                         # WebGPU web host shell
 ├── web-webgl/                   # Standalone WebGL2 shell (Safari 15.2+ / older iPad)
 ├── third_party/                 # Vendored lightweight deps (pugixml, Clipper2, etc.)
+├── pi-bridge/                   # Raspberry Pi Zero Wi-Fi-to-USB Brother bridge daemon & setup
 └── tools/                       # Build, palette conversion, and inspection scripts
 ```
 
@@ -74,6 +76,7 @@ eatstitch/
 - **[docs/GEMINI_COPILOT.md](docs/GEMINI_COPILOT.md)** — Headless `EmbroideryAPI` tool surface, undo transactions, and Gemini Function Calling + Vision architecture.
 - **[docs/INKSTITCH_COMPAT.md](docs/INKSTITCH_COMPAT.md)** — Supported `inkstitch:*` attributes, satin rail/rung conventions, and millimeter unit rules.
 - **[docs/BROTHER_PES_WORKFLOW.md](docs/BROTHER_PES_WORKFLOW.md)** — Brother `.pes`/`.pec` details, hoop sizes, and iPad-to-machine transfer flow.
+- **[docs/PI_ZERO_WIFI_BRIDGE.md](docs/PI_ZERO_WIFI_BRIDGE.md)** — Raspberry Pi Zero 2 W Wi-Fi-to-USB bridge setup, 5V power-isolation safety guide, and [`pi-bridge/`](pi-bridge/) daemon API.
 
 ---
 

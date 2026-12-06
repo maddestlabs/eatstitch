@@ -267,6 +267,11 @@ PesResult write_pes_memory(const StitchPlan& plan, std::vector<uint8_t>& out_byt
 
     int cur_x = 0;
     int cur_y = 0;
+    int min_x = 0;
+    int max_x = 0;
+    int min_y = 0;
+    int max_y = 0;
+    bool has_encoded = false;
     uint8_t color_toggle = 0x02;
 
     std::vector<uint8_t> palette_indices;
@@ -294,6 +299,16 @@ PesResult write_pes_memory(const StitchPlan& plan, std::vector<uint8_t>& out_byt
             }
             int tx = static_cast<int>(std::round(st.x_mm * 10.0f));
             int ty = static_cast<int>(std::round(st.y_mm * 10.0f));
+            if (!has_encoded) {
+                min_x = max_x = tx;
+                min_y = max_y = ty;
+                has_encoded = true;
+            } else {
+                min_x = std::min(min_x, tx);
+                max_x = std::max(max_x, tx);
+                min_y = std::min(min_y, ty);
+                max_y = std::max(max_y, ty);
+            }
             int dx = tx - cur_x;
             int dy = ty - cur_y;
             emit_pec_move(stitch_bytes, dx, dy, st.op);
@@ -355,16 +370,15 @@ PesResult write_pes_memory(const StitchPlan& plan, std::vector<uint8_t>& out_byt
     out_bytes.push_back(0xFF);
     out_bytes.push_back(0xF0);
 
-    uint16_t width_01mm = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::round(bounds.width() * 10.0f)), 1, 32767));
-    uint16_t height_01mm = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::round(bounds.height() * 10.0f)), 1, 32767));
+    uint16_t width_01mm = static_cast<uint16_t>(std::clamp<int>(max_x - min_x, 1, 32767));
+    uint16_t height_01mm = static_cast<uint16_t>(std::clamp<int>(max_y - min_y, 1, 32767));
     write_u16_le(out_bytes, width_01mm);
     write_u16_le(out_bytes, height_01mm);
     write_u16_le(out_bytes, 480u); // 0x01E0
     write_u16_le(out_bytes, 432u); // 0x01B0
-    out_bytes.push_back(0x90);
-    out_bytes.push_back(0x00);
-    out_bytes.push_back(0x90);
-    out_bytes.push_back(0x00);
+    // Origin offset from top-left of design box to stitch stream (0,0), encoded as 12-bit PEC jump values.
+    encode_pec_delta(out_bytes, -min_x, 0x90);
+    encode_pec_delta(out_bytes, -min_y, 0x90);
 
     // 5. Append stitch stream
     out_bytes.insert(out_bytes.end(), stitch_bytes.begin(), stitch_bytes.end());
